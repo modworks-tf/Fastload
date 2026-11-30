@@ -15,6 +15,11 @@
 
 mod build;
 mod import;
+mod particles;
+mod preload;
+pub use preload::parse_preload_maps;
+use particles::Layer;
+pub use particles::{EffectChoices, EffectOption, ParticlePreview, Selections};
 
 #[cfg(test)]
 mod tests;
@@ -50,7 +55,7 @@ pub const ROOT_FOLDERS: &[&str] = &[
 ];
 
 const LIBRARY_FILE: &str = "library.json";
-const LIBRARY_VERSION: u32 = 1;
+const LIBRARY_VERSION: u32 = 3;
 
 /// What a mod changes, worked out from its files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -96,6 +101,8 @@ pub struct Mod {
     pub files: usize,
     pub bytes: u64,
     pub kinds: Vec<Kind>,
+    #[serde(default, skip_serializing_if = "Selections::is_empty")]
+    pub particles: Selections,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -105,6 +112,7 @@ struct LibraryFile {
     mods: Vec<Mod>,
     /// Fingerprint of the mods the last successful build contained.
     last_build: Option<String>,
+    preload_maps: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -112,6 +120,7 @@ pub struct Library {
     root: PathBuf,
     mods: Vec<Mod>,
     last_build: Option<String>,
+    preload_maps: Vec<String>,
 }
 
 impl Library {
@@ -158,6 +167,7 @@ impl Library {
             root,
             mods: saved.mods,
             last_build: saved.last_build,
+            preload_maps: parse_preload_maps(&saved.preload_maps.join(","))?,
         };
         // Drop entries whose files were deleted by hand.
         let before = library.mods.len();
@@ -200,6 +210,7 @@ impl Library {
             version: LIBRARY_VERSION,
             mods: self.mods.clone(),
             last_build: self.last_build.clone(),
+            preload_maps: self.preload_maps.clone(),
         };
         let json = serde_json::to_vec_pretty(&file)?;
         let path = self.root.join(LIBRARY_FILE);
@@ -264,6 +275,7 @@ impl Library {
                         files: p.files,
                         bytes: p.bytes,
                         kinds: p.kinds,
+                        particles: Selections::new(),
                     };
                     // Keep several mods from one import in their own order.
                     self.mods.insert(i.min(self.mods.len()), m);
@@ -292,6 +304,39 @@ impl Library {
         self.save()
     }
 
+    /// An absent effect is an optional deletion. A supplied effect defaults to enabled.
+    pub fn select_particle(
+        &mut self,
+        id: &str,
+        path: &str,
+        name: &str,
+        removal: bool,
+        selected: bool,
+    ) -> Result<()> {
+        let i = self.index_of(id)?;
+        let old = self.mods[i].particles.clone();
+        let selections = &mut self.mods[i].particles;
+        let picks = selections.entry(path.to_owned()).or_default();
+        let (set, keep) = if removal {
+            (&mut picks.removed, selected)
+        } else {
+            (&mut picks.disabled, !selected)
+        };
+        if keep {
+            set.insert(name.to_owned());
+        } else {
+            set.remove(name);
+        }
+        if picks.disabled.is_empty() && picks.removed.is_empty() {
+            selections.remove(path);
+        }
+        if let Err(error) = self.save() {
+            self.mods[i].particles = old;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn rename(&mut self, id: &str, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() {
@@ -311,13 +356,41 @@ impl Library {
     }
 
     /// Identifies the turned-on mods and their versions, in order.
+    pub fn preload_maps(&self) -> &[String] {
+        &self.preload_maps
+    }
+
+    pub fn set_preload_maps(&mut self, maps: &str) -> Result<()> {
+        let maps = parse_preload_maps(maps)?;
+        if maps == self.preload_maps { return Ok(()); }
+        let old = std::mem::replace(&mut self.preload_maps, maps);
+        if let Err(e) = self.save() {
+            self.preload_maps = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn fingerprint(&self) -> String {
-        self.mods
+        let mut value = self.mods
             .iter()
             .filter(|m| m.enabled)
-            .map(|m| format!("{}@{}", m.id, m.updated))
+            .map(|m| {
+                if m.kinds.contains(&Kind::Particles) || !m.particles.is_empty() {
+                    format!(
+                        "{}@{}:pcf1:{}",
+                        m.id,
+                        m.updated,
+                        serde_json::to_string(&m.particles).expect("string keys")
+                    )
+                } else {
+                    format!("{}@{}", m.id, m.updated)
+                }
+            })
             .collect::<Vec<_>>()
-            .join("|")
+            .join("|");
+        if !self.preload_maps.is_empty() { value.push_str("|maps:"); value.push_str(&self.preload_maps.join(",")); }
+        value
     }
 
     /// True when the mods in TF2 don't match the library: something was
@@ -338,9 +411,15 @@ impl Library {
             self.mods
                 .iter()
                 .filter(|m| m.enabled)
-                .map(|m| (m.name.clone(), self.mod_dir(&m.id)))
+                .map(|m| Layer {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    dir: self.mod_dir(&m.id),
+                    selections: m.particles.clone(),
+                })
                 .collect(),
             self.fingerprint(),
+            self.preload_maps.clone(),
         )
     }
 
@@ -351,6 +430,7 @@ impl Library {
             let files = walk_files(&self.mod_dir(&m.id))?
                 .into_iter()
                 .map(|(rel, _)| rel)
+                .filter(|rel| !particles::is_collection(rel))
                 .collect();
             layers.push((m.id.clone(), files));
         }

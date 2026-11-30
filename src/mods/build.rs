@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use super::particles::{self, Layer, ParticleInputs, ParticlePreview};
 use super::walk_files;
 use crate::vpk::{self, DEFAULT_ARCHIVE_SIZE, VpkWriter};
 
@@ -80,8 +81,9 @@ impl Conflicts {
 #[derive(Debug, Clone)]
 pub struct BuildPlan {
     /// (mod name, its folder), highest priority first.
-    layers: Vec<(String, PathBuf)>,
+    layers: Vec<Layer>,
     pub(super) fingerprint: String,
+    preload_maps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,18 +97,51 @@ pub struct BuildReport {
     pub bytes: u64,
     /// Nothing was turned on, so the old VPK (if any) was removed.
     pub removed: bool,
+    pub preload_manifests: usize,
+    pub missing_materials: Vec<String>,
 }
 
 impl BuildPlan {
-    pub(super) fn new(layers: Vec<(String, PathBuf)>, fingerprint: String) -> Self {
+    pub(super) fn new(layers: Vec<Layer>, fingerprint: String, preload_maps: Vec<String>) -> Self {
         Self {
             layers,
             fingerprint,
+            preload_maps,
         }
     }
 
     pub fn mod_count(&self) -> usize {
         self.layers.len()
+    }
+
+    /// Use the same stock comparison as Apply, without writing any output.
+    pub fn particle_preview(&self, tf: &Path) -> Result<ParticlePreview> {
+        let mut inputs = ParticleInputs::new();
+        let mut files = Vec::new();
+        let mut owners = HashMap::new();
+        for layer in self.layers.iter().rev() {
+            for (rel, file) in walk_files(&layer.dir)? {
+                if particles::is_collection(&rel) {
+                    inputs.push(rel, layer, file);
+                } else {
+                    owners.insert(rel.clone(), layer.id.clone());
+                    files.push((&layer.id, rel));
+                }
+            }
+        }
+        let mut preview = ParticlePreview::default();
+        inputs.process(tf, None, Some(&mut preview), None)?;
+        for (id, path) in files {
+            if preview.packs.contains_key(id) {
+                let winner = owners[&path].clone();
+                preview
+                    .files
+                    .entry(id.clone())
+                    .or_default()
+                    .push((path, winner));
+            }
+        }
+        Ok(preview)
     }
 
     /// Writes the VPK into `tf_dir/custom`, or removes it when no mods are on.
@@ -120,15 +155,24 @@ impl BuildPlan {
         let mut writer = VpkWriter::new();
         let mut overridden = 0;
         let mut bytes = 0;
-        for (name, dir) in self.layers.iter().rev() {
-            for (rel, path) in walk_files(dir).with_context(|| format!("can't read {name}"))? {
+        let mut particles = ParticleInputs::new();
+        for layer in self.layers.iter().rev() {
+            for (rel, path) in
+                walk_files(&layer.dir).with_context(|| format!("can't read {}", layer.name))?
+            {
                 bytes += fs::metadata(&path)?.len();
-                if writer.add_file(&rel, path)? {
+                if particles::is_collection(&rel) {
+                    particles.push(rel, layer, path);
+                } else if writer.add_file(&rel, path)? {
                     overridden += 1;
                 }
             }
         }
 
+        let mut preload = super::preload::Preload::default();
+        let requested = !self.preload_maps.is_empty();
+        particles.process(tf_dir, Some(&mut writer), None, requested.then_some(&mut preload))?;
+        let preload_manifests = preload.add_manifests(tf_dir, &self.preload_maps, &mut writer)?;
         let removed = if writer.is_empty() {
             vpk::remove_split(&output)?;
             true
@@ -150,6 +194,8 @@ impl BuildPlan {
             overridden,
             bytes,
             removed,
+            preload_manifests,
+            missing_materials: preload.missing_materials.into_iter().collect(),
         })
     }
 }

@@ -1,5 +1,7 @@
 //! The Fastload window.
 
+mod particle_picker;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -47,6 +49,7 @@ impl Status {
 
 /// Slow work running on a background thread.
 enum JobResult {
+    Particles(anyhow::Result<mods::ParticlePreview>),
     Imported(Vec<(PathBuf, anyhow::Result<Vec<PreparedMod>>)>),
     Built(BuildPlan, anyhow::Result<BuildReport>),
 }
@@ -65,6 +68,9 @@ pub struct FastloadApp {
     status: Option<Status>,
     library: Result<Library, String>,
     conflicts: Conflicts,
+    preload_input: String,
+    material_warnings: Vec<String>,
+    particle_view: Option<mods::ParticlePreview>,
     job: Option<Job>,
     /// Paths dropped while a job was running; added when it finishes.
     queued_imports: Vec<PathBuf>,
@@ -84,12 +90,16 @@ impl FastloadApp {
         let library = Library::default_dir()
             .ok_or_else(|| "can't find your app data folder".to_owned())
             .and_then(|dir| Library::open(dir).map_err(|e| format!("{e:#}")));
+        let preload_input = library.as_ref().map(|l| l.preload_maps().join(", ")).unwrap_or_default();
         let mut app = Self {
+            preload_input,
+            material_warnings: Vec::new(),
             settings,
             install: None,
             status: None,
             library,
             conflicts: Conflicts::default(),
+            particle_view: None,
             job: None,
             queued_imports: Vec::new(),
             confirm_remove: None,
@@ -209,6 +219,7 @@ impl FastloadApp {
             return;
         }
         let Ok(library) = &self.library else { return };
+        self.particle_view = None;
         let root = library.root().to_path_buf();
         let label = match paths.as_slice() {
             [one] => format!("Adding {}…", display_name(one)),
@@ -228,9 +239,14 @@ impl FastloadApp {
     }
 
     fn build(&mut self, ctx: &egui::Context) {
-        let (Ok(library), Some(install)) = (&self.library, &self.install) else {
+        let (Ok(library), Some(install)) = (&mut self.library, &self.install) else {
             return;
         };
+        if let Err(e) = library.set_preload_maps(&self.preload_input) {
+            self.status = Status::error(format!("{e:#}"));
+            return;
+        }
+        self.material_warnings.clear();
         let plan = library.build_plan();
         let tf_dir = install.tf_dir.clone();
         self.start_job(ctx, "Applying mods to TF2…", move || {
@@ -247,6 +263,12 @@ impl FastloadApp {
         self.job = None;
 
         match result {
+            JobResult::Particles(result) => match result {
+                Ok(view) => self.particle_view = Some(view),
+                Err(e) => {
+                    self.status = Status::error(format!("Couldn't read particle effects: {e:#}"))
+                }
+            },
             JobResult::Imported(results) => self.finish_import(results),
             JobResult::Built(plan, result) => self.finish_build(&plan, result),
         }
@@ -394,10 +416,16 @@ impl FastloadApp {
             return;
         }
         self.status = if report.removed {
-            Status::ok("No mods are on, so Fastload's VPK was removed from TF2.")
+            Status::ok("No custom files to apply. Fastload's VPK was removed from TF2.")
         } else {
+            let preload = match report.preload_manifests {
+                0 => String::new(),
+                1 => " Preload manifest built for 1 map.".into(),
+                n => format!(" Preload manifests built for {n} maps."),
+            };
+            self.material_warnings = report.missing_materials;
             Status::ok(format!(
-                "Applied {} {} ({} files, {}). Restart TF2 if it's running.",
+                "Applied {} {} ({} files, {}).{preload} Restart TF2 if it's running.",
                 report.mods,
                 if report.mods == 1 { "mod" } else { "mods" },
                 report.files,
@@ -496,9 +524,19 @@ impl FastloadApp {
             return;
         }
 
-        ui.label(
-            RichText::new("Higher in the list wins when two mods change the same file.").weak(),
-        );
+        if mods
+            .iter()
+            .any(|m| m.enabled && m.kinds.contains(&Kind::Particles))
+            && ui
+                .add_enabled(
+                    self.install.is_some(),
+                    egui::Button::new("Choose particle effects"),
+                )
+                .clicked()
+        {
+            self.inspect_particles(ui.ctx());
+        }
+        ui.weak("Higher in the list wins when mods change the same file or particle effect.");
         ui.add_space(4.0);
         let names = |id: &str| {
             mods.iter()
@@ -634,8 +672,25 @@ impl FastloadApp {
 
     fn apply_bar(&mut self, ui: &mut egui::Ui) {
         let Ok(library) = &self.library else { return };
-        let needs_build = library.needs_build();
+        let parsed = mods::parse_preload_maps(&self.preload_input);
+        let needs_build = library.needs_build() || parsed.as_deref().ok() != Some(library.preload_maps());
         let on = library.mods().iter().filter(|m| m.enabled).count();
+        ui.add_enabled_ui(self.job.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Local preload maps");
+                ui.add(egui::TextEdit::singleline(&mut self.preload_input)
+                    .hint_text("e.g. cp_badlands, cp_granary"))
+                    .on_hover_text("Load enabled particle collections at map start. Leave blank to turn off.");
+            });
+        });
+        if let Err(e) = &parsed { ui.colored_label(ERR_COLOR, e.to_string()); }
+        if !self.material_warnings.is_empty() {
+            ui.collapsing(format!("{} unresolved particle material references", self.material_warnings.len()), |ui| {
+                egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
+                    for warning in &self.material_warnings { ui.label(warning); }
+                });
+            });
+        }
 
         ui.horizontal(|ui| {
             if let Some(job) = &self.job {
@@ -643,7 +698,7 @@ impl FastloadApp {
                 ui.label(&job.label);
                 return;
             }
-            let can_apply = self.install.is_some();
+            let can_apply = self.install.is_some() && parsed.is_ok();
             let label = RichText::new("Apply to TF2").strong();
             let button = egui::Button::new(if needs_build {
                 label.color(Color32::BLACK)
@@ -661,7 +716,7 @@ impl FastloadApp {
             if response.clicked() {
                 self.build(ui.ctx());
             }
-            if !can_apply {
+            if self.install.is_none() {
                 ui.label(RichText::new("Find TF2 first").weak());
             } else if needs_build {
                 ui.label(
@@ -738,7 +793,7 @@ impl eframe::App for FastloadApp {
                 ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).weak());
             });
             ui.add_space(4.0);
-            self.tf2_bar(ui);
+            ui.add_enabled_ui(self.job.is_none(), |ui| self.tf2_bar(ui));
             ui.add_space(6.0);
         });
 
@@ -757,7 +812,7 @@ impl eframe::App for FastloadApp {
             Ok(_) => {
                 self.mods_header(ui);
                 ui.add_space(4.0);
-                self.mod_list(ui);
+                ui.add_enabled_ui(self.job.is_none(), |ui| self.mod_list(ui));
             }
             Err(e) => {
                 ui.heading("Mods");
@@ -767,6 +822,7 @@ impl eframe::App for FastloadApp {
             }
         });
 
+        self.particle_picker(&ctx);
         self.hud_warning(&ctx);
         self.paint_drop_hint(&ctx);
     }
