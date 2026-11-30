@@ -103,13 +103,19 @@ pub fn resolve_user_choice(picked: &Path) -> Result<PathBuf, InvalidReason> {
 /// Finds TF2 without asking the user. Returns `None` if nothing valid is found.
 pub fn detect() -> Option<Tf2Install> {
     if let Some(tf_dir) = detect_via_steam() {
-        return Some(Tf2Install { tf_dir, source: Source::Steam });
+        return Some(Tf2Install {
+            tf_dir,
+            source: Source::Steam,
+        });
     }
     common_install_dirs()
         .into_iter()
         .map(|install| install.join(GAME_DIR))
         .find(|tf_dir| validate(tf_dir).is_ok())
-        .map(|tf_dir| Tf2Install { tf_dir, source: Source::CommonPath })
+        .map(|tf_dir| Tf2Install {
+            tf_dir,
+            source: Source::CommonPath,
+        })
 }
 
 fn detect_via_steam() -> Option<PathBuf> {
@@ -155,7 +161,11 @@ fn common_install_dirs() -> Vec<PathBuf> {
 
     steam_roots
         .into_iter()
-        .map(|root| root.join("steamapps").join("common").join("Team Fortress 2"))
+        .map(|root| {
+            root.join("steamapps")
+                .join("common")
+                .join("Team Fortress 2")
+        })
         .collect()
 }
 
@@ -184,14 +194,20 @@ mod tests {
     #[test]
     fn rejects_missing_folder() {
         let root = tempfile::tempdir().unwrap();
-        assert_eq!(validate(&root.path().join("nope")), Err(InvalidReason::NotADirectory));
+        assert_eq!(
+            validate(&root.path().join("nope")),
+            Err(InvalidReason::NotADirectory)
+        );
     }
 
     #[test]
     fn rejects_folder_without_gameinfo() {
         let (_root, tf) = fake_install();
         fs::remove_file(tf.join("gameinfo.txt")).unwrap();
-        assert_eq!(validate(&tf), Err(InvalidReason::MissingFile("gameinfo.txt")));
+        assert_eq!(
+            validate(&tf),
+            Err(InvalidReason::MissingFile("gameinfo.txt"))
+        );
     }
 
     #[test]
@@ -199,7 +215,10 @@ mod tests {
         // Another Source game has gameinfo.txt but not TF2's VPKs.
         let (_root, tf) = fake_install();
         fs::remove_file(tf.join("tf2_misc_dir.vpk")).unwrap();
-        assert_eq!(validate(&tf), Err(InvalidReason::MissingFile("tf2_misc_dir.vpk")));
+        assert_eq!(
+            validate(&tf),
+            Err(InvalidReason::MissingFile("tf2_misc_dir.vpk"))
+        );
     }
 
     #[test]

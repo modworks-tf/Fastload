@@ -11,6 +11,7 @@ Early. What works today:
 - **Finds TF2 by itself.** It asks Steam where its libraries are and looks for TF2 (app 440) in every one, so installs on other drives and in custom library folders are found too. If Steam's config can't be read, it scans the common Steam folders on every drive.
 - **Manual fallback.** You can pick the `Team Fortress 2` folder, the `tf` folder or `tf/custom`, and Fastload works out the right one. Your choice is remembered.
 - Settings live in `%APPDATA%\Fastload`, so nothing is written next to the exe.
+- **VPK reader and writer** (`src/vpk/`). Reads VPK versions 1 and 2, single-file and split (`_dir.vpk` + `_000.vpk`…), checking each file's CRC and the MD5 hashes. Writes version 2 in the same layout and with the same hashes as Valve's `vpk.exe`, either as one file or split into numbered archives. Writes go to a temp file first, so a failed build never leaves a broken VPK in `tf/custom`.
 
 Coming next: mod management, particle (PCF) merging and building the custom VPK.
 
@@ -26,7 +27,21 @@ The exe ends up at `target/release/fastload.exe`. It only depends on DLLs that s
 
 ```sh
 cargo test                 # unit tests
-cargo test -- --ignored    # also checks detection against the TF2 install on this machine
+cargo test -- --ignored    # also tests against the TF2 install on this machine:
+                           # detection, reading tf2_misc_dir.vpk, and
+                           # cross-checking VPKs with TF2's bin/x64/vpk.exe
+```
+
+### VPK developer tool
+
+`examples/vpk.rs` is a small command-line tool for poking at VPKs with Fastload's code. It isn't part of the app.
+
+```sh
+cargo run --release --example vpk -- list    <file.vpk>
+cargo run --release --example vpk -- verify  <file.vpk>
+cargo run --release --example vpk -- extract <file.vpk> <out dir> [path prefix]
+cargo run --release --example vpk -- pack    <src dir> <out.vpk>
+cargo run --release --example vpk -- pack    <src dir> <out_dir.vpk> [archive MB]
 ```
 
 ## License

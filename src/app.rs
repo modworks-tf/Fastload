@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 
-use crate::tf2::{self, Tf2Install};
+use fastload::tf2::{self, Tf2Install};
 
 const SETTINGS_KEY: &str = "settings";
 const OK_COLOR: Color32 = Color32::from_rgb(110, 200, 120);
@@ -37,7 +37,11 @@ impl FastloadApp {
             .storage
             .and_then(|s| eframe::get_value(s, SETTINGS_KEY))
             .unwrap_or_default();
-        let mut app = Self { settings, install: None, status: None };
+        let mut app = Self {
+            settings,
+            install: None,
+            status: None,
+        };
         app.find_install();
         app
     }
@@ -46,7 +50,10 @@ impl FastloadApp {
     fn find_install(&mut self) {
         if let Some(dir) = &self.settings.manual_tf_dir {
             if tf2::validate(dir).is_ok() {
-                self.install = Some(Tf2Install { tf_dir: dir.clone(), source: tf2::Source::Manual });
+                self.install = Some(Tf2Install {
+                    tf_dir: dir.clone(),
+                    source: tf2::Source::Manual,
+                });
                 return;
             }
             // The saved folder moved or was deleted; fall back to detection.
@@ -59,7 +66,10 @@ impl FastloadApp {
         self.settings.manual_tf_dir = None;
         self.find_install();
         self.status = Some(match &self.install {
-            Some(install) => Status { text: format!("TF2 {}.", install.source), is_error: false },
+            Some(install) => Status {
+                text: format!("TF2 {}.", install.source),
+                is_error: false,
+            },
             None => Status {
                 text: "Still couldn't find TF2. Choose its folder by hand.".into(),
                 is_error: true,
@@ -72,13 +82,21 @@ impl FastloadApp {
         if let Some(install) = &self.install {
             dialog = dialog.set_directory(&install.tf_dir);
         }
-        let Some(picked) = dialog.pick_folder() else { return };
+        let Some(picked) = dialog.pick_folder() else {
+            return;
+        };
 
         match tf2::resolve_user_choice(&picked) {
             Ok(tf_dir) => {
                 self.settings.manual_tf_dir = Some(tf_dir.clone());
-                self.install = Some(Tf2Install { tf_dir, source: tf2::Source::Manual });
-                self.status = Some(Status { text: "TF2 folder saved.".into(), is_error: false });
+                self.install = Some(Tf2Install {
+                    tf_dir,
+                    source: tf2::Source::Manual,
+                });
+                self.status = Some(Status {
+                    text: "TF2 folder saved.".into(),
+                    is_error: false,
+                });
             }
             Err(reason) => {
                 self.status = Some(Status {
@@ -117,7 +135,11 @@ impl FastloadApp {
                 });
             }
             None => {
-                ui.label(RichText::new("TF2 wasn't found automatically").color(ERR_COLOR).strong());
+                ui.label(
+                    RichText::new("TF2 wasn't found automatically")
+                        .color(ERR_COLOR)
+                        .strong(),
+                );
                 ui.label("Pick your Team Fortress 2 folder (or the tf folder inside it).");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -133,9 +155,16 @@ impl FastloadApp {
     }
 
     fn open_in_file_manager(&mut self, path: &Path) {
-        let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+        let program = if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
         if let Err(e) = std::process::Command::new(program).arg(path).spawn() {
-            self.status = Some(Status { text: format!("Couldn't open the folder: {e}"), is_error: true });
+            self.status = Some(Status {
+                text: format!("Couldn't open the folder: {e}"),
+                is_error: true,
+            });
         }
     }
 }
