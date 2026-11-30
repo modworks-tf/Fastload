@@ -2,13 +2,15 @@
 
 mod particle_picker;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 
 use fastload::mods::{self, BuildPlan, BuildReport, Conflicts, Kind, Library, PreparedMod};
+use fastload::check::{self, GameIndex, Severity};
 use fastload::tf2::{self, Tf2Install};
 
 const SETTINGS_KEY: &str = "settings";
@@ -79,6 +81,26 @@ pub struct FastloadApp {
     casual_preloader: bool,
     /// Imported HUDs waiting for the user to confirm the warning.
     pending_huds: Vec<PreparedMod>,
+    checks: Checks,
+}
+
+/// The compatibility checker's state. Checks run on a background thread
+/// whenever the mods in the library or the TF2 folder change.
+#[derive(Default)]
+struct Checks {
+    reports: HashMap<String, check::Report>,
+    /// TF2's file list, kept for the TF2 folder it was read from.
+    game: Option<(PathBuf, Arc<GameIndex>)>,
+    running: Option<mpsc::Receiver<CheckResult>>,
+    /// What the current reports describe: the TF2 folder and each mod's version.
+    checked: String,
+    error: Option<String>,
+}
+
+struct CheckResult {
+    fingerprint: String,
+    game: anyhow::Result<(PathBuf, Arc<GameIndex>)>,
+    reports: anyhow::Result<HashMap<String, check::Report>>,
 }
 
 impl FastloadApp {
@@ -104,6 +126,7 @@ impl FastloadApp {
             queued_imports: Vec::new(),
             confirm_remove: None,
             pending_huds: Vec::new(),
+            checks: Checks::default(),
             casual_preloader: false,
         };
         app.find_install();
@@ -434,6 +457,69 @@ impl FastloadApp {
         };
     }
 
+    // ---- Compatibility checks ---------------------------------------------
+
+    /// Identifies what a check covers: the TF2 folder and every mod's version.
+    fn check_fingerprint(&self) -> Option<String> {
+        let (Ok(library), Some(install)) = (&self.library, &self.install) else {
+            return None;
+        };
+        let mut parts: Vec<String> =
+            library.mods().iter().map(|m| format!("{}@{}", m.id, m.updated)).collect();
+        parts.sort();
+        parts.push(install.tf_dir.display().to_string());
+        Some(parts.join("|"))
+    }
+
+    /// Collects a finished check, and starts one if the mods or the TF2
+    /// folder changed since the last.
+    fn update_checks(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.checks.running {
+            let Ok(result) = rx.try_recv() else { return };
+            self.checks.running = None;
+            self.checks.error = None;
+            match result.game {
+                Ok(game) => self.checks.game = Some(game),
+                Err(e) => self.checks.error = Some(format!("Couldn't read TF2's files: {e:#}")),
+            }
+            match result.reports {
+                Ok(reports) => self.checks.reports = reports,
+                Err(e) => {
+                    self.checks.error.get_or_insert(format!("Couldn't check mods: {e:#}"));
+                }
+            }
+            self.checks.checked = result.fingerprint;
+        }
+
+        let Some(fingerprint) = self.check_fingerprint() else { return };
+        if fingerprint == self.checks.checked {
+            return;
+        }
+        let (Ok(library), Some(install)) = (&self.library, &self.install) else { return };
+        let mods: Vec<(String, PathBuf)> =
+            library.mods().iter().map(|m| (m.id.clone(), library.mod_dir(&m.id))).collect();
+        let tf_dir = install.tf_dir.clone();
+        let cached = self.checks.game.clone().filter(|(dir, _)| *dir == tf_dir);
+
+        // Recorded now so the same state isn't checked twice.
+        self.checks.checked = fingerprint.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let game = match cached {
+                Some(game) => Ok(game),
+                None => GameIndex::load(&tf_dir).map(|index| (tf_dir, Arc::new(index))),
+            };
+            let reports = match &game {
+                Ok((_, index)) => check::check_library(&mods, index),
+                Err(e) => Err(anyhow::anyhow!("{e:#}")),
+            };
+            let _ = tx.send(CheckResult { fingerprint, game, reports });
+            ctx.request_repaint();
+        });
+        self.checks.running = Some(rx);
+    }
+
     // ---- UI ----------------------------------------------------------------
 
     fn tf2_bar(&mut self, ui: &mut egui::Ui) {
@@ -510,6 +596,9 @@ impl FastloadApp {
             }
             ui.label(RichText::new("or drop them on this window").weak());
         });
+        if let Some(error) = &self.checks.error {
+            ui.label(RichText::new(error).color(ERR_COLOR).small());
+        }
     }
 
     fn mod_list(&mut self, ui: &mut egui::Ui) {
@@ -607,6 +696,12 @@ impl FastloadApp {
                                         );
                                     }
                                 }
+                                issues_view(
+                                    ui,
+                                    &m.id,
+                                    self.checks.reports.get(&m.id),
+                                    self.checks.running.is_some(),
+                                );
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -784,6 +879,7 @@ impl eframe::App for FastloadApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
+        self.update_checks(&ctx);
         self.handle_dropped_files(&ctx);
 
         egui::Panel::top("header").show(ui, |ui| {
@@ -861,6 +957,62 @@ fn arrow_button(ui: &mut egui::Ui, up: bool, enabled: bool) -> egui::Response {
         egui::Stroke::NONE,
     ));
     response
+}
+
+/// A mod's compatibility report: a one-line summary that opens to the details.
+fn issues_view(ui: &mut egui::Ui, id: &str, report: Option<&check::Report>, checking: bool) {
+    let Some(report) = report else {
+        if checking {
+            ui.label(RichText::new("Checking…").weak().small());
+        }
+        return;
+    };
+    if report.is_clean() {
+        return;
+    }
+
+    let counts = [
+        (Severity::Problem, "problem", "problems"),
+        (Severity::Warning, "warning", "warnings"),
+        (Severity::Note, "note", "notes"),
+    ];
+    let summary = counts
+        .iter()
+        .filter_map(|(severity, one, many)| match report.count(*severity) {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {many}")),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let worst = report.issues.first().map_or(Severity::Note, |i| i.severity);
+    let text = RichText::new(summary).small();
+    let text = match worst {
+        Severity::Problem => text.color(ERR_COLOR),
+        Severity::Warning => text.color(WARN_COLOR),
+        Severity::Note => text.weak(),
+    };
+
+    egui::CollapsingHeader::new(text).id_salt(("issues", id)).show(ui, |ui| {
+        const SHOWN: usize = 8;
+        for issue in &report.issues {
+            let title = RichText::new(&issue.title).strong();
+            ui.label(match issue.severity {
+                Severity::Problem => title.color(ERR_COLOR),
+                Severity::Warning => title.color(WARN_COLOR),
+                Severity::Note => title,
+            });
+            ui.label(RichText::new(issue.explanation).weak().small());
+            for file in issue.files.iter().take(SHOWN) {
+                ui.label(RichText::new(file).monospace().small());
+            }
+            if issue.files.len() > SHOWN {
+                let more = format!("…and {} more", issue.files.len() - SHOWN);
+                ui.label(RichText::new(more).weak().small());
+            }
+            ui.add_space(6.0);
+        }
+    });
 }
 
 fn display_name(path: &Path) -> String {

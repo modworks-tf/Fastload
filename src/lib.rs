@@ -1,6 +1,7 @@
 //! Fastload's core: everything except the window, so it can be tested and
 //! reused (for example by the `vpk` developer tool in `examples/`).
 
+pub mod check;
 pub mod logo;
 pub mod mods;
 mod pcf;
