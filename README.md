@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" width="96" alt="Fastload logo">
+
 # Fastload
 
 A TF2 mod preloader that is a single `.exe` and nothing else. No Python, no installer, no folder of support files.
