@@ -1,0 +1,25 @@
+[package]
+name = "fastload"
+version = "0.1.0"
+edition = "2024"
+description = "A single-exe TF2 mod preloader, inspired by casual-pre-loader"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/modworks-tf/Fastload"
+publish = false
+
+[dependencies]
+anyhow = "1"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+steamlocate = "2.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
