@@ -387,3 +387,22 @@ fn spots_casual_preloader() {
     write(&tf, "custom/_casual_preloader.vpk", "x");
     assert!(casual_preloader_installed(&tf));
 }
+
+#[test]
+fn recognises_huds() {
+    let (dir, library) = new_library();
+    let hud = dir.path().join("Some HUD");
+    write(&hud, "resource/ui/hudplayerhealth.res", "res");
+    write(&hud, "scripts/hudlayout.res", "res");
+    write(&hud, "materials/vgui/replay/thumbnails/x.vmt", "vmt");
+    write(&hud, "info.vdf", "not kept");
+    let layout_only = dir.path().join("Layout Tweak");
+    write(&layout_only, "scripts/hudlayout.res", "res");
+    let not_hud = dir.path().join("Scripts Only");
+    write(&not_hud, "scripts/items/items_game.txt", "x");
+
+    let kinds = |path: &Path| prepare_import(library.root(), path).unwrap().remove(0).kinds;
+    assert_eq!(kinds(&hud), [Kind::Hud, Kind::Textures]);
+    assert_eq!(kinds(&layout_only), [Kind::Hud]);
+    assert_eq!(kinds(&not_hud), [Kind::Scripts]);
+}

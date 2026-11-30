@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 
-use fastload::mods::{self, BuildPlan, BuildReport, Conflicts, Library, PreparedMod};
+use fastload::mods::{self, BuildPlan, BuildReport, Conflicts, Kind, Library, PreparedMod};
 use fastload::tf2::{self, Tf2Install};
 
 const SETTINGS_KEY: &str = "settings";
@@ -71,6 +71,8 @@ pub struct FastloadApp {
     /// Mod waiting for a second click on Remove.
     confirm_remove: Option<String>,
     casual_preloader: bool,
+    /// Imported HUDs waiting for the user to confirm the warning.
+    pending_huds: Vec<PreparedMod>,
 }
 
 impl FastloadApp {
@@ -91,6 +93,7 @@ impl FastloadApp {
             job: None,
             queued_imports: Vec::new(),
             confirm_remove: None,
+            pending_huds: Vec::new(),
             casual_preloader: false,
         };
         app.find_install();
@@ -258,23 +261,122 @@ impl FastloadApp {
         let mut added = Vec::new();
         let mut errors = Vec::new();
         for (path, result) in results {
-            match result.and_then(|prepared| match &mut self.library {
-                Ok(library) => library.add(prepared),
-                Err(_) => Ok(Vec::new()),
-            }) {
-                Ok(ids) => added.extend(ids),
-                Err(e) => errors.push(format!("{}: {e:#}", display_name(&path))),
+            let prepared = match result {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    errors.push(format!("{}: {e:#}", display_name(&path)));
+                    continue;
+                }
+            };
+            // New HUDs wait for the user to confirm; everything else goes in.
+            let (huds, others): (Vec<_>, Vec<_>) = prepared
+                .into_iter()
+                .partition(|p| self.needs_hud_warning(p));
+            self.pending_huds.extend(huds);
+            if let Ok(library) = &mut self.library {
+                match library.add(others) {
+                    Ok(ids) => added.extend(ids),
+                    Err(e) => errors.push(format!("{}: {e:#}", display_name(&path))),
+                }
             }
         }
         self.refresh_conflicts();
         self.status = if !errors.is_empty() {
             Status::error(errors.join("\n"))
+        } else if added.is_empty() {
+            None
         } else {
             Status::ok(match added.len() {
                 1 => "Added 1 mod. Apply to TF2 when you're ready.".to_owned(),
                 n => format!("Added {n} mods. Apply to TF2 when you're ready."),
             })
         };
+    }
+
+    /// A HUD needs confirming unless it updates a HUD the user already added.
+    fn needs_hud_warning(&self, prepared: &PreparedMod) -> bool {
+        if !prepared.kinds.contains(&Kind::Hud) {
+            return false;
+        }
+        let Ok(library) = &self.library else {
+            return true;
+        };
+        !library
+            .mods()
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(&prepared.name) && m.kinds.contains(&Kind::Hud))
+    }
+
+    fn hud_warning(&mut self, ctx: &egui::Context) {
+        if self.pending_huds.is_empty() {
+            return;
+        }
+        let names: Vec<String> = self.pending_huds.iter().map(|p| p.name.clone()).collect();
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("hud-warning")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading(if names.len() == 1 {
+                "This mod is a custom HUD".to_owned()
+            } else {
+                format!("{} of these mods are custom HUDs", names.len())
+            });
+            ui.add_space(4.0);
+            for name in &names {
+                ui.label(RichText::new(name).strong());
+            }
+            ui.add_space(8.0);
+            ui.label("HUDs replace TF2's menus and in-game interface, so they can break things:");
+            ui.add_space(4.0);
+            for line in [
+                "It mixes with any HUD you already have in tf/custom, which usually gives broken \
+                 or overlapping menus. Use one HUD at a time.",
+                "Custom fonts usually don't load from inside a VPK, so text may show in the wrong \
+                 font.",
+                "After a TF2 update, an outdated HUD can hide parts of the interface or crash the \
+                 game at startup. Turn it off and apply again to undo it.",
+                "It overrides other mods that change menus or HUD files, such as main menu tweaks \
+                 or custom damage numbers.",
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("•");
+                    ui.label(line);
+                });
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Add anyway").strong()).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Don't add").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(false);
+        }
+
+        let Some(add) = choice else { return };
+        let huds = std::mem::take(&mut self.pending_huds);
+        if add {
+            self.status = match &mut self.library {
+                Ok(library) => match library.add(huds) {
+                    Ok(ids) => Status::ok(format!(
+                        "Added {} HUD{}. Apply to TF2 when you're ready.",
+                        ids.len(),
+                        if ids.len() == 1 { "" } else { "s" }
+                    )),
+                    Err(e) => Status::error(format!("{e:#}")),
+                },
+                Err(_) => None,
+            };
+            self.refresh_conflicts();
+        } else {
+            for hud in &huds {
+                let _ = std::fs::remove_dir_all(&hud.staged);
+            }
+            self.status = Status::ok(format!("Didn't add {}.", names.join(", ")));
+        }
     }
 
     fn finish_build(&mut self, plan: &BuildPlan, result: anyhow::Result<BuildReport>) {
@@ -665,6 +767,7 @@ impl eframe::App for FastloadApp {
             }
         });
 
+        self.hud_warning(&ctx);
         self.paint_drop_hint(&ctx);
     }
 
