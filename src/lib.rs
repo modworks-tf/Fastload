@@ -2,5 +2,6 @@
 //! reused (for example by the `vpk` developer tool in `examples/`).
 
 pub mod logo;
+pub mod mods;
 pub mod tf2;
 pub mod vpk;

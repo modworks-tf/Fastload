@@ -1,15 +1,19 @@
 //! The Fastload window.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 
+use fastload::mods::{self, BuildPlan, BuildReport, Conflicts, Library, PreparedMod};
 use fastload::tf2::{self, Tf2Install};
 
 const SETTINGS_KEY: &str = "settings";
 const OK_COLOR: Color32 = Color32::from_rgb(110, 200, 120);
 const ERR_COLOR: Color32 = Color32::from_rgb(230, 100, 90);
+const WARN_COLOR: Color32 = Color32::from_rgb(230, 180, 80);
+const ACCENT: Color32 = Color32::from_rgb(0x02, 0xA9, 0xFF);
 
 /// What Fastload remembers between runs. eframe stores this in the user's
 /// app-data folder, so nothing is written next to the exe.
@@ -25,10 +29,48 @@ struct Status {
     is_error: bool,
 }
 
+impl Status {
+    fn ok(text: impl Into<String>) -> Option<Self> {
+        Some(Self {
+            text: text.into(),
+            is_error: false,
+        })
+    }
+
+    fn error(text: impl Into<String>) -> Option<Self> {
+        Some(Self {
+            text: text.into(),
+            is_error: true,
+        })
+    }
+}
+
+/// Slow work running on a background thread.
+enum JobResult {
+    Imported(Vec<(PathBuf, anyhow::Result<Vec<PreparedMod>>)>),
+    Built(BuildPlan, anyhow::Result<BuildReport>),
+}
+
+/// A change picked in the mod list, applied after drawing it.
+type Action = Box<dyn FnOnce(&mut FastloadApp)>;
+
+struct Job {
+    label: String,
+    result: mpsc::Receiver<JobResult>,
+}
+
 pub struct FastloadApp {
     settings: Settings,
     install: Option<Tf2Install>,
     status: Option<Status>,
+    library: Result<Library, String>,
+    conflicts: Conflicts,
+    job: Option<Job>,
+    /// Paths dropped while a job was running; added when it finishes.
+    queued_imports: Vec<PathBuf>,
+    /// Mod waiting for a second click on Remove.
+    confirm_remove: Option<String>,
+    casual_preloader: bool,
 }
 
 impl FastloadApp {
@@ -37,12 +79,22 @@ impl FastloadApp {
             .storage
             .and_then(|s| eframe::get_value(s, SETTINGS_KEY))
             .unwrap_or_default();
+        let library = Library::default_dir()
+            .ok_or_else(|| "can't find your app data folder".to_owned())
+            .and_then(|dir| Library::open(dir).map_err(|e| format!("{e:#}")));
         let mut app = Self {
             settings,
             install: None,
             status: None,
+            library,
+            conflicts: Conflicts::default(),
+            job: None,
+            queued_imports: Vec::new(),
+            confirm_remove: None,
+            casual_preloader: false,
         };
         app.find_install();
+        app.refresh_conflicts();
         app
     }
 
@@ -54,30 +106,33 @@ impl FastloadApp {
                     tf_dir: dir.clone(),
                     source: tf2::Source::Manual,
                 });
+                self.check_custom_folder();
                 return;
             }
             // The saved folder moved or was deleted; fall back to detection.
             self.settings.manual_tf_dir = None;
         }
         self.install = tf2::detect();
+        self.check_custom_folder();
+    }
+
+    fn check_custom_folder(&mut self) {
+        self.casual_preloader = self
+            .install
+            .as_ref()
+            .is_some_and(|i| mods::casual_preloader_installed(&i.tf_dir));
     }
 
     fn detect_again(&mut self) {
         self.settings.manual_tf_dir = None;
         self.find_install();
-        self.status = Some(match &self.install {
-            Some(install) => Status {
-                text: format!("TF2 {}.", install.source),
-                is_error: false,
-            },
-            None => Status {
-                text: "Still couldn't find TF2. Choose its folder by hand.".into(),
-                is_error: true,
-            },
-        });
+        self.status = match &self.install {
+            Some(install) => Status::ok(format!("TF2 {}.", install.source)),
+            None => Status::error("Still couldn't find TF2. Choose its folder by hand."),
+        };
     }
 
-    fn choose_folder(&mut self) {
+    fn choose_tf2_folder(&mut self) {
         let mut dialog = rfd::FileDialog::new().set_title("Choose your Team Fortress 2 folder");
         if let Some(install) = &self.install {
             dialog = dialog.set_directory(&install.tf_dir);
@@ -93,65 +148,467 @@ impl FastloadApp {
                     tf_dir,
                     source: tf2::Source::Manual,
                 });
-                self.status = Some(Status {
-                    text: "TF2 folder saved.".into(),
-                    is_error: false,
-                });
+                self.check_custom_folder();
+                self.status = Status::ok("TF2 folder saved.");
             }
             Err(reason) => {
-                self.status = Some(Status {
-                    text: format!("Can't use {}: {reason}.", picked.display()),
-                    is_error: true,
-                });
+                self.status = Status::error(format!("Can't use {}: {reason}.", picked.display()));
             }
         }
     }
 
-    fn tf2_section(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Team Fortress 2");
-        ui.add_space(4.0);
-
-        match self.install.clone() {
-            Some(install) => {
-                ui.label(RichText::new("TF2 found").color(OK_COLOR).strong());
-                ui.label(RichText::new(install.tf_dir.display().to_string()).monospace());
-                ui.label(RichText::new(capitalize(&install.source.to_string())).weak());
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Open folder").clicked() {
-                        self.open_in_file_manager(&install.tf_dir);
-                    }
-                    if ui.button("Choose another folder…").clicked() {
-                        self.choose_folder();
-                    }
-                    if install.source == tf2::Source::Manual
-                        && ui
-                            .button("Detect again")
-                            .on_hover_text("Forget the folder you chose and search automatically")
-                            .clicked()
-                    {
-                        self.detect_again();
-                    }
-                });
-            }
-            None => {
-                ui.label(
-                    RichText::new("TF2 wasn't found automatically")
-                        .color(ERR_COLOR)
-                        .strong(),
-                );
-                ui.label("Pick your Team Fortress 2 folder (or the tf folder inside it).");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Choose folder…").clicked() {
-                        self.choose_folder();
-                    }
-                    if ui.button("Detect again").clicked() {
-                        self.detect_again();
-                    }
-                });
+    fn refresh_conflicts(&mut self) {
+        if let Ok(library) = &self.library {
+            match library.conflicts() {
+                Ok(conflicts) => self.conflicts = conflicts,
+                Err(e) => self.status = Status::error(format!("Couldn't check conflicts: {e:#}")),
             }
         }
+    }
+
+    /// Runs a library change, then refreshes what depends on it.
+    fn change_library(&mut self, change: impl FnOnce(&mut Library) -> anyhow::Result<()>) {
+        let Ok(library) = &mut self.library else {
+            return;
+        };
+        if let Err(e) = change(library) {
+            self.status = Status::error(format!("{e:#}"));
+        }
+        self.refresh_conflicts();
+    }
+
+    // ---- Background jobs ---------------------------------------------------
+
+    fn start_job(
+        &mut self,
+        ctx: &egui::Context,
+        label: impl Into<String>,
+        work: impl FnOnce() -> JobResult + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            ctx.request_repaint();
+        });
+        self.job = Some(Job {
+            label: label.into(),
+            result: rx,
+        });
+    }
+
+    fn import(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.job.is_some() {
+            self.queued_imports.extend(paths);
+            return;
+        }
+        let Ok(library) = &self.library else { return };
+        let root = library.root().to_path_buf();
+        let label = match paths.as_slice() {
+            [one] => format!("Adding {}…", display_name(one)),
+            many => format!("Adding {} items…", many.len()),
+        };
+        self.start_job(ctx, label, move || {
+            JobResult::Imported(
+                paths
+                    .into_iter()
+                    .map(|p| {
+                        let result = mods::prepare_import(&root, &p);
+                        (p, result)
+                    })
+                    .collect(),
+            )
+        });
+    }
+
+    fn build(&mut self, ctx: &egui::Context) {
+        let (Ok(library), Some(install)) = (&self.library, &self.install) else {
+            return;
+        };
+        let plan = library.build_plan();
+        let tf_dir = install.tf_dir.clone();
+        self.start_job(ctx, "Applying mods to TF2…", move || {
+            let result = plan.run(&tf_dir);
+            JobResult::Built(plan, result)
+        });
+    }
+
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.job else { return };
+        let Ok(result) = job.result.try_recv() else {
+            return;
+        };
+        self.job = None;
+
+        match result {
+            JobResult::Imported(results) => self.finish_import(results),
+            JobResult::Built(plan, result) => self.finish_build(&plan, result),
+        }
+        self.check_custom_folder();
+        if !self.queued_imports.is_empty() {
+            let queued = std::mem::take(&mut self.queued_imports);
+            self.import(ctx, queued);
+        }
+    }
+
+    fn finish_import(&mut self, results: Vec<(PathBuf, anyhow::Result<Vec<PreparedMod>>)>) {
+        let mut added = Vec::new();
+        let mut errors = Vec::new();
+        for (path, result) in results {
+            match result.and_then(|prepared| match &mut self.library {
+                Ok(library) => library.add(prepared),
+                Err(_) => Ok(Vec::new()),
+            }) {
+                Ok(ids) => added.extend(ids),
+                Err(e) => errors.push(format!("{}: {e:#}", display_name(&path))),
+            }
+        }
+        self.refresh_conflicts();
+        self.status = if !errors.is_empty() {
+            Status::error(errors.join("\n"))
+        } else {
+            Status::ok(match added.len() {
+                1 => "Added 1 mod. Apply to TF2 when you're ready.".to_owned(),
+                n => format!("Added {n} mods. Apply to TF2 when you're ready."),
+            })
+        };
+    }
+
+    fn finish_build(&mut self, plan: &BuildPlan, result: anyhow::Result<BuildReport>) {
+        let report = match result {
+            Ok(report) => report,
+            Err(e) => {
+                self.status = Status::error(format!("Couldn't apply mods: {e:#}"));
+                return;
+            }
+        };
+        if let Ok(library) = &mut self.library
+            && let Err(e) = library.mark_built(plan)
+        {
+            self.status = Status::error(format!("{e:#}"));
+            return;
+        }
+        self.status = if report.removed {
+            Status::ok("No mods are on, so Fastload's VPK was removed from TF2.")
+        } else {
+            Status::ok(format!(
+                "Applied {} {} ({} files, {}). Restart TF2 if it's running.",
+                report.mods,
+                if report.mods == 1 { "mod" } else { "mods" },
+                report.files,
+                format_bytes(report.bytes),
+            ))
+        };
+    }
+
+    // ---- UI ----------------------------------------------------------------
+
+    fn tf2_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("TF2").strong());
+            match self.install.clone() {
+                Some(install) => {
+                    // Buttons on the right; the path takes what's left and
+                    // is shortened with "…" in narrow windows.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if install.source == tf2::Source::Manual
+                            && ui
+                                .small_button("Detect again")
+                                .on_hover_text(
+                                    "Forget the folder you chose and search automatically",
+                                )
+                                .clicked()
+                        {
+                            self.detect_again();
+                        }
+                        if ui.small_button("Change…").clicked() {
+                            self.choose_tf2_folder();
+                        }
+                        if ui.small_button("Open").clicked() {
+                            self.open_in_file_manager(&install.tf_dir);
+                        }
+                        let path = install.tf_dir.display().to_string();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&path).monospace()).truncate())
+                                .on_hover_text(format!(
+                                    "{path}
+{}",
+                                    capitalize(&install.source.to_string())
+                                ));
+                        });
+                    });
+                }
+                None => {
+                    ui.label(RichText::new("wasn't found automatically").color(ERR_COLOR));
+                    if ui.small_button("Choose folder…").clicked() {
+                        self.choose_tf2_folder();
+                    }
+                    if ui.small_button("Detect again").clicked() {
+                        self.detect_again();
+                    }
+                }
+            }
+        });
+    }
+
+    fn mods_header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Mods");
+            ui.add_space(8.0);
+            let busy = self.job.is_some();
+            if ui
+                .add_enabled(!busy, egui::Button::new("Add folder…"))
+                .clicked()
+                && let Some(dirs) = rfd::FileDialog::new()
+                    .set_title("Add mod folders")
+                    .pick_folders()
+            {
+                self.import(ui.ctx(), dirs);
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new("Add .zip or .vpk…"))
+                .clicked()
+                && let Some(files) = rfd::FileDialog::new()
+                    .set_title("Add mods")
+                    .add_filter("Mods", &["zip", "vpk"])
+                    .pick_files()
+            {
+                self.import(ui.ctx(), files);
+            }
+            ui.label(RichText::new("or drop them on this window").weak());
+        });
+    }
+
+    fn mod_list(&mut self, ui: &mut egui::Ui) {
+        let Ok(library) = &self.library else { return };
+        let mods: Vec<mods::Mod> = library.mods().to_vec();
+        if mods.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("No mods yet").size(16.0));
+                ui.label(RichText::new("Add a mod folder, .zip or .vpk to get started.").weak());
+            });
+            return;
+        }
+
+        ui.label(
+            RichText::new("Higher in the list wins when two mods change the same file.").weak(),
+        );
+        ui.add_space(4.0);
+        let names = |id: &str| {
+            mods.iter()
+                .find(|m| m.id == id)
+                .map_or_else(|| id.to_owned(), |m| m.name.clone())
+        };
+
+        let mut action: Option<Action> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let count = mods.len();
+                for (index, m) in mods.iter().enumerate() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let mut enabled = m.enabled;
+                            if ui
+                                .checkbox(&mut enabled, "")
+                                .on_hover_text("Turn on or off")
+                                .changed()
+                            {
+                                let id = m.id.clone();
+                                action = Some(Box::new(move |app: &mut Self| {
+                                    app.change_library(|l| l.set_enabled(&id, enabled));
+                                }));
+                            }
+                            ui.vertical(|ui| {
+                                let name = RichText::new(&m.name).strong();
+                                ui.label(if m.enabled { name } else { name.weak() });
+                                let kinds = m
+                                    .kinds
+                                    .iter()
+                                    .map(|k| k.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{kinds} · {} {} · {}",
+                                        m.files,
+                                        if m.files == 1 { "file" } else { "files" },
+                                        format_bytes(m.bytes)
+                                    ))
+                                    .weak()
+                                    .small(),
+                                );
+                                if let Some(c) = self.conflicts.get(&m.id) {
+                                    for (other, n) in &c.overridden_by {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{n} {} replaced by {}",
+                                                plural(*n),
+                                                names(other)
+                                            ))
+                                            .color(WARN_COLOR)
+                                            .small(),
+                                        );
+                                    }
+                                    for (other, n) in &c.overrides {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Replaces {n} {} from {}",
+                                                plural(*n),
+                                                names(other)
+                                            ))
+                                            .color(ACCENT)
+                                            .small(),
+                                        );
+                                    }
+                                }
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let confirming = self.confirm_remove.as_deref() == Some(&m.id);
+                                    let remove = if confirming {
+                                        egui::Button::new(
+                                            RichText::new("Really remove?").color(ERR_COLOR),
+                                        )
+                                    } else {
+                                        egui::Button::new("Remove")
+                                    };
+                                    if ui
+                                        .add(remove)
+                                        .on_hover_text("Delete this mod from Fastload")
+                                        .clicked()
+                                    {
+                                        let id = m.id.clone();
+                                        action = Some(Box::new(move |app: &mut Self| {
+                                            if app.confirm_remove.as_deref() == Some(&id) {
+                                                app.confirm_remove = None;
+                                                app.change_library(|l| l.remove(&id));
+                                            } else {
+                                                app.confirm_remove = Some(id);
+                                            }
+                                        }));
+                                    }
+                                    for (up, target, enabled, hint) in [
+                                        (false, index + 1, index + 1 < count, "Lower priority"),
+                                        (
+                                            true,
+                                            index.saturating_sub(1),
+                                            index > 0,
+                                            "Higher priority",
+                                        ),
+                                    ] {
+                                        if arrow_button(ui, up, enabled)
+                                            .on_hover_text(hint)
+                                            .clicked()
+                                        {
+                                            let id = m.id.clone();
+                                            action = Some(Box::new(move |app: &mut Self| {
+                                                app.change_library(|l| l.move_to(&id, target));
+                                            }));
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
+            });
+
+        if let Some(action) = action {
+            // Any click other than a confirmation cancels a pending remove.
+            let pending = self.confirm_remove.clone();
+            action(self);
+            if self.confirm_remove == pending && pending.is_some() {
+                self.confirm_remove = None;
+            }
+        }
+    }
+
+    fn apply_bar(&mut self, ui: &mut egui::Ui) {
+        let Ok(library) = &self.library else { return };
+        let needs_build = library.needs_build();
+        let on = library.mods().iter().filter(|m| m.enabled).count();
+
+        ui.horizontal(|ui| {
+            if let Some(job) = &self.job {
+                ui.spinner();
+                ui.label(&job.label);
+                return;
+            }
+            let can_apply = self.install.is_some();
+            let label = RichText::new("Apply to TF2").strong();
+            let button = egui::Button::new(if needs_build {
+                label.color(Color32::BLACK)
+            } else {
+                label
+            })
+            .fill(if needs_build {
+                ACCENT
+            } else {
+                ui.visuals().widgets.inactive.bg_fill
+            });
+            let response = ui
+                .add_enabled(can_apply, button)
+                .on_hover_text("Build the mods that are on into one VPK in tf/custom");
+            if response.clicked() {
+                self.build(ui.ctx());
+            }
+            if !can_apply {
+                ui.label(RichText::new("Find TF2 first").weak());
+            } else if needs_build {
+                ui.label(
+                    RichText::new("You have changes that aren't in TF2 yet").color(WARN_COLOR),
+                );
+            } else {
+                ui.label(RichText::new(format!("TF2 is up to date ({on} on)")).color(OK_COLOR));
+            }
+        });
+        if self.casual_preloader {
+            ui.label(
+                RichText::new(
+                    "Casual Preloader's VPK is also in tf/custom. Its mods load too; \
+                     Fastload's take priority where both change the same file.",
+                )
+                .color(WARN_COLOR)
+                .small(),
+            );
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        self.import(ctx, dropped);
+    }
+
+    fn paint_drop_hint(&self, ctx: &egui::Context) {
+        if ctx.input(|i| i.raw.hovered_files.is_empty()) {
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("drop"),
+        ));
+        let rect = ctx.content_rect();
+        painter.rect_filled(rect, 0.0, Color32::from_black_alpha(190));
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop to add mods",
+            egui::FontId::proportional(24.0),
+            Color32::WHITE,
+        );
     }
 
     fn open_in_file_manager(&mut self, path: &Path) {
@@ -161,47 +618,115 @@ impl FastloadApp {
             "xdg-open"
         };
         if let Err(e) = std::process::Command::new(program).arg(path).spawn() {
-            self.status = Some(Status {
-                text: format!("Couldn't open the folder: {e}"),
-                is_error: true,
-            });
+            self.status = Status::error(format!("Couldn't open the folder: {e}"));
         }
     }
 }
 
 impl eframe::App for FastloadApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_job(&ctx);
+        self.handle_dropped_files(&ctx);
+
         egui::Panel::top("header").show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Fastload").size(22.0).strong());
                 ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).weak());
             });
+            ui.add_space(4.0);
+            self.tf2_bar(ui);
             ui.add_space(6.0);
         });
 
-        if let Some(status) = &self.status {
-            let color = if status.is_error { ERR_COLOR } else { OK_COLOR };
-            let text = RichText::new(status.text.clone()).color(color);
-            egui::Panel::bottom("status").show(ui, |ui| {
+        egui::Panel::bottom("apply").show(ui, |ui| {
+            ui.add_space(6.0);
+            if let Some(status) = &self.status {
+                let color = if status.is_error { ERR_COLOR } else { OK_COLOR };
+                ui.label(RichText::new(&status.text).color(color));
                 ui.add_space(4.0);
-                ui.label(text);
-                ui.add_space(4.0);
-            });
-        }
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.tf2_section(ui);
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.heading("Mods");
-            ui.label(RichText::new("Mod management is coming next.").weak());
+            }
+            self.apply_bar(ui);
+            ui.add_space(6.0);
         });
+
+        egui::CentralPanel::default().show(ui, |ui| match &self.library {
+            Ok(_) => {
+                self.mods_header(ui);
+                ui.add_space(4.0);
+                self.mod_list(ui);
+            }
+            Err(e) => {
+                ui.heading("Mods");
+                ui.label(
+                    RichText::new(format!("Couldn't open the mod library: {e}")).color(ERR_COLOR),
+                );
+            }
+        });
+
+        self.paint_drop_hint(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+    }
+}
+
+/// A small button with a triangle pointing up or down. Drawn rather than
+/// typed, since egui's built-in fonts have no arrow characters.
+fn arrow_button(ui: &mut egui::Ui, up: bool, enabled: bool) -> egui::Response {
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new("").min_size(egui::vec2(24.0, 20.0)),
+    );
+    let color = ui.style().interact(&response).fg_stroke.color;
+    let c = response.rect.center();
+    let (w, h) = (5.0, 3.5);
+    let points = if up {
+        vec![
+            egui::pos2(c.x - w, c.y + h),
+            egui::pos2(c.x + w, c.y + h),
+            egui::pos2(c.x, c.y - h),
+        ]
+    } else {
+        vec![
+            egui::pos2(c.x - w, c.y - h),
+            egui::pos2(c.x + w, c.y - h),
+            egui::pos2(c.x, c.y + h),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        color,
+        egui::Stroke::NONE,
+    ));
+    response
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "file" } else { "files" }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 

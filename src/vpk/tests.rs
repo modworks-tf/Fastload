@@ -447,3 +447,39 @@ fn we_read_valve_tool_vpks() {
         assert_contents(&reader);
     }
 }
+
+/// TF2 keeps its VPKs open without sharing, like this. A build then has to
+/// fail up front and leave the old VPK untouched.
+#[cfg(windows)]
+#[test]
+fn split_build_fails_cleanly_when_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_vpk = dir.path().join("mods_dir.vpk");
+    sample_writer().write_split(&dir_vpk, 1_000).unwrap();
+    let before: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let dir_bytes = fs::read(&dir_vpk).unwrap();
+
+    let archive = dir.path().join("mods_001.vpk");
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&archive)
+        .unwrap();
+
+    let mut writer = VpkWriter::new();
+    writer.add_bytes("cfg/new.cfg", "new").unwrap();
+    let err = format!("{:#}", writer.write_split(&dir_vpk, 1_000).unwrap_err());
+    assert!(err.contains("TF2 running"), "{err}");
+
+    let after: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(before, after, "no files added or removed");
+    assert_eq!(fs::read(&dir_vpk).unwrap(), dir_bytes);
+}

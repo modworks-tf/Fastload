@@ -15,7 +15,11 @@ Early. What works today:
 - Settings live in `%APPDATA%\Fastload`, so nothing is written next to the exe.
 - **VPK reader and writer** (`src/vpk/`). Reads VPK versions 1 and 2, single-file and split (`_dir.vpk` + `_000.vpk`…), checking each file's CRC and the MD5 hashes. Writes version 2 in the same layout and with the same hashes as Valve's `vpk.exe`, either as one file or split into numbered archives. Writes go to a temp file first, so a failed build never leaves a broken VPK in `tf/custom`.
 
-Coming next: mod management, particle (PCF) merging and building the custom VPK.
+- **Mod management.** Add mods as folders, `.zip` or `.vpk` files (with the buttons or by dropping them on the window). Fastload finds the mod content even inside wrapper folders, and a zip or folder holding several mods becomes several entries. Turn mods on and off, and order them: when two mods change the same file, the one higher in the list wins, and each mod shows what it replaces or loses. Adding a mod with the same name again updates it in place.
+- **Apply to TF2** builds every mod that's on into one VPK, `tf/custom/_fastload_dir.vpk` (plus numbered archives). With nothing on, it removes that VPK again. Fastload never edits TF2's own files, and refuses to build while TF2 has its VPK open, so a build can't end half-done.
+- Mods are stored in `%APPDATA%\Fastload\library`, so the originals can be moved or deleted after adding.
+
+Coming next: particle (PCF) merging, so particle mods only replace the effects they change, and loading mods in casual (`sv_pure`) servers.
 
 ## Building
 
@@ -32,6 +36,19 @@ cargo test                 # unit tests
 cargo test -- --ignored    # also tests against the TF2 install on this machine:
                            # detection, reading tf2_misc_dir.vpk, and
                            # cross-checking VPKs with TF2's bin/x64/vpk.exe
+```
+
+### Testing without touching your real setup
+
+Two environment variables point Fastload somewhere else:
+
+- `FASTLOAD_LIBRARY`: the mod library folder (default `%APPDATA%\Fastload\library`).
+- `FASTLOAD_TF2`: the TF2 folder to use instead of the detected one. Point it at a copy, for example a folder with a `tf` subfolder holding `gameinfo.txt` and `tf2_misc_dir.vpk`.
+
+```powershell
+$env:FASTLOAD_LIBRARY = "$env:TEMP\fastload-test\library"
+$env:FASTLOAD_TF2 = "$env:TEMP\fastload-test\Team Fortress 2"
+.\target\release\fastload.exe
 ```
 
 ### VPK developer tool

@@ -14,11 +14,13 @@ eframe = { version = "0.37", default-features = false, features = ["default_font
 md-5 = "0.11"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 steamlocate = "2.1"
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 png = "0.18"
-tempfile = "3"
 
 [profile.release]
 opt-level = 3

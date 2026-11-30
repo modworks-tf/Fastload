@@ -1,0 +1,389 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::vpk::{VpkReader, VpkWriter};
+
+fn write(root: &Path, rel: &str, data: &str) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, data).unwrap();
+}
+
+fn new_library() -> (tempfile::TempDir, Library) {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path().join("library")).unwrap();
+    (dir, library)
+}
+
+fn import(library: &mut Library, path: &Path) -> Vec<String> {
+    let prepared = prepare_import(library.root(), path).unwrap();
+    library.add(prepared).unwrap()
+}
+
+fn import_err(library: &Library, path: &Path) -> String {
+    format!("{:#}", prepare_import(library.root(), path).unwrap_err())
+}
+
+fn names(library: &Library) -> Vec<&str> {
+    library.mods().iter().map(|m| m.name.as_str()).collect()
+}
+
+fn files_of(library: &Library, id: &str) -> Vec<String> {
+    walk_files(&library.mod_dir(id))
+        .unwrap()
+        .into_iter()
+        .map(|(rel, _)| rel)
+        .collect()
+}
+
+fn make_zip(path: &Path, entries: &[(&str, &str)]) {
+    let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    for (name, data) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+fn fake_tf_dir(root: &Path) -> PathBuf {
+    let tf = root.join("Team Fortress 2").join("tf");
+    fs::create_dir_all(tf.join("custom")).unwrap();
+    tf
+}
+
+#[test]
+fn imports_a_folder() {
+    let (dir, mut library) = new_library();
+    let src = dir.path().join("Cool Mod");
+    write(&src, "materials/models/a.vmt", "vmt");
+    write(&src, "Sound/x.wav", "wav");
+    write(&src, "readme.txt", "not packed");
+    write(&src, ".git/config", "not packed");
+
+    let ids = import(&mut library, &src);
+    assert_eq!(ids, ["cool-mod"]);
+    let m = library.get("cool-mod").unwrap();
+    assert_eq!(m.name, "Cool Mod");
+    assert!(m.enabled);
+    assert_eq!((m.files, m.bytes), (2, 6));
+    assert_eq!(m.kinds, [Kind::Textures, Kind::Sounds]);
+    // Top-level folder names are lowercased; nothing outside them is kept.
+    assert_eq!(
+        files_of(&library, "cool-mod"),
+        ["materials/models/a.vmt", "sound/x.wav"]
+    );
+    // The original folder is untouched.
+    assert!(src.join("readme.txt").exists());
+}
+
+#[test]
+fn finds_content_inside_wrapper_folders() {
+    let (dir, mut library) = new_library();
+    let download = dir.path().join("download");
+    write(&download, "CoolMod/CoolMod/models/x.mdl", "mdl");
+    import(&mut library, &download);
+    assert_eq!(names(&library), ["CoolMod"]);
+}
+
+#[test]
+fn one_folder_can_hold_several_mods() {
+    let (dir, mut library) = new_library();
+    let pack = dir.path().join("pack");
+    write(&pack, "Alpha/materials/a.vmt", "a");
+    write(&pack, "Beta/sound/b.wav", "b");
+    let existing = dir.path().join("Existing");
+    write(&existing, "cfg/x.cfg", "x");
+    import(&mut library, &existing);
+
+    import(&mut library, &pack);
+    // New mods go on top, keeping their order.
+    assert_eq!(names(&library), ["Alpha", "Beta", "Existing"]);
+}
+
+#[test]
+fn imports_zips() {
+    let (dir, mut library) = new_library();
+    let wrapped = dir.path().join("download.zip");
+    make_zip(
+        &wrapped,
+        &[
+            ("My Mod/particles/explosion.pcf", "pcf"),
+            ("My Mod/readme.txt", "x"),
+        ],
+    );
+    let bare = dir.path().join("Bare Mod.zip");
+    make_zip(
+        &bare,
+        &[("models/x.mdl", "mdl"), ("materials/x.vmt", "vmt")],
+    );
+
+    import(&mut library, &wrapped);
+    import(&mut library, &bare);
+    assert_eq!(names(&library), ["Bare Mod", "My Mod"]);
+    assert_eq!(files_of(&library, "my-mod"), ["particles/explosion.pcf"]);
+    assert_eq!(library.get("my-mod").unwrap().kinds, [Kind::Particles]);
+}
+
+#[test]
+fn refuses_zips_that_escape_their_folder() {
+    let (dir, library) = new_library();
+    let evil = dir.path().join("evil.zip");
+    make_zip(
+        &evil,
+        &[("materials/ok.vmt", "ok"), ("../../escaped.txt", "bad")],
+    );
+    let err = import_err(&library, &evil);
+    assert!(err.contains("outside"), "{err}");
+    assert!(!dir.path().join("escaped.txt").exists());
+    assert!(!library.root().join("escaped.txt").exists());
+}
+
+#[test]
+fn imports_vpks() {
+    let (dir, mut library) = new_library();
+    let mut writer = VpkWriter::new();
+    writer.add_bytes("materials/x.vmt", "vmt").unwrap();
+    writer
+        .add_bytes("readme.txt", "root files are skipped")
+        .unwrap();
+    writer.write_single(dir.path().join("hats.vpk")).unwrap();
+    writer
+        .write_split(dir.path().join("split_dir.vpk"), 1)
+        .unwrap();
+
+    import(&mut library, &dir.path().join("hats.vpk"));
+    // Picking an archive of a split VPK imports the whole thing.
+    import(&mut library, &dir.path().join("split_000.vpk"));
+    assert_eq!(names(&library), ["split", "hats"]);
+    assert_eq!(files_of(&library, "hats"), ["materials/x.vmt"]);
+    assert_eq!(
+        fs::read_to_string(library.mod_dir("split").join("materials/x.vmt")).unwrap(),
+        "vmt"
+    );
+}
+
+#[test]
+fn imports_vpks_found_in_a_folder() {
+    let (dir, mut library) = new_library();
+    let folder = dir.path().join("download");
+    fs::create_dir_all(&folder).unwrap();
+    let mut writer = VpkWriter::new();
+    writer.add_bytes("sound/x.wav", "wav").unwrap();
+    writer.write_single(folder.join("loud.vpk")).unwrap();
+    import(&mut library, &folder);
+    assert_eq!(names(&library), ["loud"]);
+}
+
+#[test]
+fn rejects_things_that_arent_mods() {
+    let (dir, library) = new_library();
+    let empty = dir.path().join("empty");
+    write(&empty, "notes/readme.txt", "hi");
+    assert!(import_err(&library, &empty).contains("doesn't contain a TF2 mod"));
+
+    let text = dir.path().join("mod.txt");
+    fs::write(&text, "hi").unwrap();
+    assert!(import_err(&library, &text).contains("aren't supported"));
+
+    let mut writer = VpkWriter::new();
+    writer.add_bytes("readme.txt", "x").unwrap();
+    writer.write_single(dir.path().join("junk.vpk")).unwrap();
+    assert!(
+        import_err(&library, &dir.path().join("junk.vpk")).contains("doesn't contain TF2 content")
+    );
+
+    assert!(import_err(&library, &dir.path().join("orphan_000.vpk")).contains("split VPK"));
+}
+
+#[test]
+fn adding_a_mod_again_updates_it_in_place() {
+    let (dir, mut library) = new_library();
+    let v1 = dir.path().join("v1").join("Hats");
+    write(&v1, "materials/old.vmt", "old");
+    let other = dir.path().join("Other");
+    write(&other, "cfg/x.cfg", "x");
+    import(&mut library, &v1);
+    import(&mut library, &other);
+    library.set_enabled("hats", false).unwrap();
+    library.mark_built(&library.build_plan()).unwrap();
+    let before = library.get("hats").unwrap().clone();
+
+    let v2 = dir.path().join("v2").join("hats"); // name matches case-insensitively
+    write(&v2, "materials/new.vmt", "new");
+    import(&mut library, &v2);
+
+    assert_eq!(
+        names(&library),
+        ["Other", "Hats"],
+        "keeps its place and name"
+    );
+    let after = library.get("hats").unwrap();
+    assert!(!after.enabled, "keeps its on/off state");
+    assert!(after.updated > before.updated);
+    assert_eq!(files_of(&library, "hats"), ["materials/new.vmt"]);
+}
+
+#[test]
+fn order_switches_and_removal_persist() {
+    let (dir, mut library) = new_library();
+    for name in ["One", "Two", "Three"] {
+        let src = dir.path().join(name);
+        write(&src, "cfg/x.cfg", name);
+        import(&mut library, &src);
+    }
+    assert_eq!(names(&library), ["Three", "Two", "One"]);
+
+    library.move_to("one", 0).unwrap();
+    library.set_enabled("two", false).unwrap();
+    library.rename("three", "  Third  ").unwrap();
+    library.remove("three").ok();
+    assert_eq!(names(&library), ["One", "Two"]);
+    assert!(!library.mod_dir("three").exists());
+    assert!(library.rename("one", "   ").is_err());
+
+    let reopened = Library::open(library.root()).unwrap();
+    assert_eq!(names(&reopened), ["One", "Two"]);
+    assert!(!reopened.get("two").unwrap().enabled);
+}
+
+#[test]
+fn ids_stay_unique() {
+    let (dir, mut library) = new_library();
+    let a = dir.path().join("a").join("Mod!");
+    let b = dir.path().join("b").join("Mod&");
+    write(&a, "cfg/a.cfg", "a");
+    write(&b, "cfg/b.cfg", "b");
+    assert_eq!(import(&mut library, &a), ["mod"]);
+    assert_eq!(import(&mut library, &b), ["mod-2"]);
+}
+
+#[test]
+fn open_cleans_up_after_interruptions() {
+    let (dir, mut library) = new_library();
+    let src = dir.path().join("Kept");
+    write(&src, "cfg/x.cfg", "x");
+    import(&mut library, &src);
+    let gone = dir.path().join("Gone");
+    write(&gone, "cfg/y.cfg", "y");
+    import(&mut library, &gone);
+
+    // An import that never finished, and a mod folder deleted by hand.
+    write(library.root(), ".staging/mod-123/cfg/z.cfg", "z");
+    fs::remove_dir_all(library.mod_dir("gone")).unwrap();
+
+    let reopened = Library::open(library.root()).unwrap();
+    assert_eq!(names(&reopened), ["Kept"]);
+    assert!(!reopened.root().join(".staging").exists());
+}
+
+#[test]
+fn reports_conflicts_between_turned_on_mods() {
+    let (dir, mut library) = new_library();
+    let low = dir.path().join("Low");
+    write(&low, "materials/shared.vmt", "low");
+    write(&low, "materials/Shared2.vmt", "low");
+    write(&low, "materials/only_low.vmt", "low");
+    let high = dir.path().join("High");
+    write(&high, "materials/shared.vmt", "high");
+    write(&high, "materials/shared2.vmt", "high");
+    import(&mut library, &low);
+    import(&mut library, &high); // goes on top
+
+    let conflicts = library.conflicts().unwrap();
+    let high_c = conflicts.get("high").unwrap();
+    assert_eq!(high_c.overrides, [("low".to_owned(), 2)]);
+    assert!(high_c.overridden_by.is_empty());
+    assert_eq!(
+        conflicts.get("low").unwrap().overridden_by,
+        [("high".to_owned(), 2)]
+    );
+
+    library.set_enabled("high", false).unwrap();
+    let conflicts = library.conflicts().unwrap();
+    assert!(conflicts.get("low").is_none() && conflicts.get("high").is_none());
+}
+
+#[test]
+fn builds_turned_on_mods_into_one_vpk() {
+    let (dir, mut library) = new_library();
+    let tf = fake_tf_dir(dir.path());
+    let low = dir.path().join("Low");
+    write(&low, "materials/shared.vmt", "low");
+    write(&low, "sound/low.wav", "low");
+    let high = dir.path().join("High");
+    write(&high, "materials/shared.vmt", "high");
+    write(&high, "models/high.mdl", "high");
+    let off = dir.path().join("Off");
+    write(&off, "cfg/off.cfg", "off");
+    import(&mut library, &off);
+    import(&mut library, &low);
+    import(&mut library, &high);
+    library.set_enabled("off", false).unwrap();
+    // A stale sound cache from an earlier build.
+    write(&tf, "custom/_fastload_dir.vpk.sound.cache", "stale");
+
+    assert!(library.needs_build());
+    let plan = library.build_plan();
+    assert_eq!(plan.mod_count(), 2);
+    let report = plan.run(&tf).unwrap();
+    library.mark_built(&plan).unwrap();
+    assert_eq!(
+        report,
+        BuildReport {
+            mods: 2,
+            files: 3,
+            overridden: 1,
+            bytes: 14,
+            removed: false
+        }
+    );
+    assert!(!library.needs_build());
+
+    let vpk = VpkReader::open(tf.join("custom").join(OUTPUT_NAME)).unwrap();
+    vpk.verify_md5().unwrap();
+    assert_eq!(
+        vpk.read("materials/shared.vmt").unwrap(),
+        b"high",
+        "higher mod wins"
+    );
+    assert_eq!(vpk.read("sound/low.wav").unwrap(), b"low");
+    assert!(!vpk.contains("cfg/off.cfg"), "turned-off mods aren't built");
+    assert!(!tf.join("custom/_fastload_dir.vpk.sound.cache").exists());
+
+    // Any change to what's turned on or its order needs a rebuild.
+    library.move_to("low", 0).unwrap();
+    assert!(library.needs_build());
+}
+
+#[test]
+fn building_with_nothing_on_removes_the_vpk() {
+    let (dir, mut library) = new_library();
+    let tf = fake_tf_dir(dir.path());
+    let src = dir.path().join("Mod");
+    write(&src, "cfg/x.cfg", "x");
+    import(&mut library, &src);
+    library.build_plan().run(&tf).unwrap();
+    assert!(tf.join("custom").join(OUTPUT_NAME).exists());
+    write(&tf, "custom/someone_elses.vpk", "left alone");
+
+    library.set_enabled("mod", false).unwrap();
+    let report = library.build_plan().run(&tf).unwrap();
+    assert!(report.removed);
+    let left: Vec<_> = fs::read_dir(tf.join("custom"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["someone_elses.vpk"]);
+}
+
+#[test]
+fn spots_casual_preloader() {
+    let dir = tempfile::tempdir().unwrap();
+    let tf = fake_tf_dir(dir.path());
+    assert!(!casual_preloader_installed(&tf));
+    write(&tf, "custom/_casual_preloader.vpk", "x");
+    assert!(casual_preloader_installed(&tf));
+}

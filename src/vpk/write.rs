@@ -194,12 +194,27 @@ impl VpkWriter {
             .with_context(|| format!("{} must end in _dir.vpk", dir_vpk.display()))?;
         ensure!(max_archive_size > 0, "archive size must be above zero");
 
+        // Fail before writing anything if a file we'd replace is locked (TF2
+        // keeps its VPKs open while running), so a build never ends half-done.
+        let mut existing = vec![dir_vpk.to_path_buf()];
+        existing.extend(
+            (0..EMBEDDED_ARCHIVE)
+                .map(|i| archive_path(&prefix, i))
+                .take_while(|p| p.exists()),
+        );
+        for path in existing.iter().filter(|p| p.exists()) {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .with_context(|| format!("can't replace {} (is TF2 running?)", path.display()))?;
+        }
+
         let mut placed = BTreeMap::new();
         let mut archives: Vec<(PathBuf, PathBuf)> = Vec::new(); // (temp, final)
         let mut current: Option<BufWriter<File>> = None;
         let mut current_len: u64 = 0;
 
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<PathBuf> {
             for (path, source) in &self.files {
                 let length = source.len()?;
                 let fits = current_len == 0 || current_len + length <= max_archive_size;
@@ -251,7 +266,7 @@ impl VpkWriter {
             }
 
             let tree = build_tree(&placed);
-            write_atomically(dir_vpk, |file| {
+            write_temp(dir_vpk, |file| {
                 let mut out = Md5Writer::new(file);
                 write_header(&mut out, &tree, 0)?;
                 out.write_all(&tree)?;
@@ -259,19 +274,26 @@ impl VpkWriter {
             })
         })();
 
-        if let Err(e) = result {
-            for (temp, _) in &archives {
-                let _ = fs::remove_file(temp);
+        let dir_temp = match result {
+            Ok(temp) => temp,
+            Err(e) => {
+                for (temp, _) in &archives {
+                    let _ = fs::remove_file(temp);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
 
+        // Archives first, the directory file last: until it's replaced, TF2
+        // still sees a complete (old) VPK.
         let mut written = Vec::with_capacity(archives.len());
         for (temp, final_path) in archives {
             fs::rename(&temp, &final_path)
                 .with_context(|| format!("can't replace {}", final_path.display()))?;
             written.push(final_path);
         }
+        fs::rename(&dir_temp, dir_vpk)
+            .with_context(|| format!("can't replace {}", dir_vpk.display()))?;
         remove_stale_archives(&prefix, written.len())?;
         Ok(written)
     }
@@ -428,6 +450,19 @@ fn write_atomically(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
 ) -> Result<()> {
+    let temp = write_temp(path, write)?;
+    fs::rename(&temp, path).with_context(|| {
+        let _ = fs::remove_file(&temp);
+        format!("can't replace {}", path.display())
+    })
+}
+
+/// Writes through `write` into a temp file next to `path` and returns the
+/// temp file's path. The temp file is removed if anything fails.
+fn write_temp(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+) -> Result<PathBuf> {
     let temp = temp_path(path);
     let result = (|| {
         let file =
@@ -435,10 +470,13 @@ fn write_atomically(
         let mut file = BufWriter::new(file);
         write(&mut file)?;
         file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        fs::rename(&temp, path).with_context(|| format!("can't replace {}", path.display()))
+        Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    match result {
+        Ok(()) => Ok(temp),
+        Err(e) => {
+            let _ = fs::remove_file(&temp);
+            Err(e)
+        }
     }
-    result
 }

@@ -114,6 +114,29 @@ fn archive_prefix(dir_vpk: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(dir_vpk.with_file_name(base))
 }
 
+/// Deletes a split VPK: `dir_vpk` and its numbered archives. Returns whether
+/// anything was there. Missing files are not an error.
+pub fn remove_split(dir_vpk: &std::path::Path) -> Result<bool> {
+    use anyhow::Context;
+    let prefix = archive_prefix(dir_vpk).context("not a _dir.vpk path")?;
+    let mut removed = false;
+    let paths = std::iter::once(dir_vpk.to_path_buf())
+        .chain((0..EMBEDDED_ARCHIVE).map(|i| archive_path(&prefix, i)));
+    for (i, path) in paths.enumerate() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            // Archives are numbered without gaps, so stop at the first missing one.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && i > 0 => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("can't remove {} (is TF2 running?)", path.display()));
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Path of archive `index` for a split VPK with the given prefix.
 fn archive_path(prefix: &std::path::Path, index: u16) -> std::path::PathBuf {
     let mut name = prefix.file_name().unwrap_or_default().to_os_string();

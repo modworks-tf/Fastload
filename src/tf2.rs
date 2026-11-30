@@ -101,7 +101,18 @@ pub fn resolve_user_choice(picked: &Path) -> Result<PathBuf, InvalidReason> {
 }
 
 /// Finds TF2 without asking the user. Returns `None` if nothing valid is found.
+///
+/// The `FASTLOAD_TF2` environment variable, if set to a valid folder, is used
+/// instead (handy for testing against a copy rather than the real game).
 pub fn detect() -> Option<Tf2Install> {
+    if let Some(dir) = std::env::var_os("FASTLOAD_TF2") {
+        return resolve_user_choice(Path::new(&dir))
+            .ok()
+            .map(|tf_dir| Tf2Install {
+                tf_dir,
+                source: Source::Manual,
+            });
+    }
     if let Some(tf_dir) = detect_via_steam() {
         return Some(Tf2Install {
             tf_dir,
