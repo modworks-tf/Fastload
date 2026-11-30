@@ -44,6 +44,14 @@ cargo run --release --example vpk -- pack    <src dir> <out.vpk>
 cargo run --release --example vpk -- pack    <src dir> <out_dir.vpk> [archive MB]
 ```
 
+### Logo
+
+The logo is defined as shapes in `src/logo.rs`. The app draws its window icon from them, and this regenerates `assets/logo.svg`, `assets/logo.png` and `assets/icon.ico` (the exe's icon) after a change:
+
+```sh
+cargo run --example logo
+```
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

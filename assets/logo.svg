@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Fastload</title>
+  <mask id="behind-f">
+    <rect width="256" height="256" fill="white"/>
+    <g fill="black"><rect x="28" y="16" width="64" height="208"/><rect x="28" y="16" width="176" height="60"/><rect x="28" y="104" width="152" height="60"/></g>
+  </mask>
+  <g fill="#02A9FF" mask="url(#behind-f)"><rect x="116" y="84" width="44" height="148"/><rect x="116" y="188" width="104" height="44"/></g>
+  <g fill="#FEFEFE"><rect x="36" y="24" width="48" height="192"/><rect x="36" y="24" width="160" height="44"/><rect x="36" y="112" width="136" height="44"/></g>
+</svg>
