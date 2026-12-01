@@ -503,8 +503,8 @@ impl FastloadApp {
         let mut notes = Vec::new();
         match added.len() {
             0 => {}
-            1 => notes.push("Added 1 mod. Apply to TF2 when you're ready.".to_owned()),
-            n => notes.push(format!("Added {n} mods. Apply to TF2 when you're ready.")),
+            1 => notes.push("Added 1 mod. Apply when you're ready.".to_owned()),
+            n => notes.push(format!("Added {n} mods. Apply when you're ready.")),
         }
         if !skipped_huds.is_empty() {
             notes.push(format!(

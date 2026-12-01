@@ -2,8 +2,7 @@
 name = "fastload"
 version = "0.1.0"
 edition = "2024"
-description = "A single-exe TF2 mod preloader, inspired by casual-pre-loader"
-license = "GPL-3.0-or-later"
+description = "A TF2 mod manager in a single exe"
 repository = "https://github.com/modworks-tf/Fastload"
 publish = false
 

@@ -381,7 +381,7 @@ impl Library {
         self.save()
     }
 
-    /// An absent effect is an optional deletion. A supplied effect defaults to enabled.
+    /// Changes one particle choice and saves. See [`Self::select_particles`].
     pub fn select_particle(
         &mut self,
         id: &str,
@@ -390,34 +390,15 @@ impl Library {
         removal: bool,
         selected: bool,
     ) -> Result<()> {
-        let i = self.index_of(id)?;
-        let old = self.mods[i].particles.clone();
-        let selections = &mut self.mods[i].particles;
-        let picks = selections.entry(path.to_owned()).or_default();
-        let (set, keep) = if removal {
-            (&mut picks.removed, selected)
-        } else {
-            (&mut picks.disabled, !selected)
-        };
-        if keep {
-            set.insert(name.to_owned());
-        } else {
-            set.remove(name);
-        }
-        if picks.disabled.is_empty() && picks.removed.is_empty() {
-            selections.remove(path);
-        }
-        if let Err(error) = self.save() {
-            self.mods[i].particles = old;
-            return Err(error);
-        }
-        Ok(())
+        let pick = (id.to_owned(), path.to_owned(), name.to_owned(), removal, selected);
+        self.select_particles(&[pick])
     }
 
     /// Applies several particle choices and saves once. Each pick is
-    /// (mod id, collection path, effect name, removal, selected), with the
-    /// same meaning as in [`Self::select_particle`]. Nothing changes if
-    /// saving fails.
+    /// (mod id, collection path, effect name, removal, selected). An effect
+    /// a mod supplies is used unless it's deselected; a stock effect a mod
+    /// leaves out is only removed if `removal` and `selected` are both set.
+    /// Nothing changes if any pick is invalid or saving fails.
     pub fn select_particles(&mut self, picks: &[(String, String, String, bool, bool)]) -> Result<()> {
         let old: Vec<Selections> = self.mods.iter().map(|m| m.particles.clone()).collect();
         let restore = |library: &mut Self| {

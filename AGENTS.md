@@ -6,9 +6,8 @@ changing anything. `README.md` is the user-facing description, and
 
 ## What Fastload is
 
-Fastload is a TF2 mod manager and preloader, inspired by cueki's
-[casual-pre-loader](https://github.com/cueki/casual-pre-loader) and written in
-Rust. The goals, in order:
+Fastload is a Team Fortress 2 mod manager and preloader, written in Rust.
+The goals, in order:
 
 1. **One `.exe`, nothing else.** No installer, no Python, no folder of
    support files, no DLLs beyond the ones Windows ships. Assets like the logo

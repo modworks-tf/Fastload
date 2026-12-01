@@ -327,7 +327,6 @@ fn builds_turned_on_mods_into_one_vpk() {
 
     assert!(library.needs_build());
     let plan = library.build_plan();
-    assert_eq!(plan.mod_count(), 2);
     let report = plan.run(&tf).unwrap();
     library.mark_built(&plan).unwrap();
     assert_eq!(

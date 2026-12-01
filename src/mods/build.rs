@@ -107,10 +107,6 @@ impl BuildPlan {
         }
     }
 
-    pub fn mod_count(&self) -> usize {
-        self.layers.len()
-    }
-
     /// Use the same stock comparison as Apply, without writing any output.
     pub fn particle_preview(&self, tf: &Path) -> Result<ParticlePreview> {
         let mut inputs = ParticleInputs::new();
