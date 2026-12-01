@@ -53,7 +53,8 @@ impl Status {
 enum JobResult {
     Particles(anyhow::Result<mods::ParticlePreview>),
     Imported(Vec<(PathBuf, anyhow::Result<Vec<PreparedMod>>)>),
-    Built(BuildPlan, anyhow::Result<BuildReport>),
+    /// The build, then the tf/custom originals moved out (if the build worked).
+    Built(BuildPlan, anyhow::Result<BuildReport>, anyhow::Result<Vec<String>>),
 }
 
 /// A change picked in the mod list, applied after drawing it.
@@ -78,8 +79,9 @@ pub struct FastloadApp {
     /// Mod waiting for a second click on Remove.
     confirm_remove: Option<String>,
     casual_preloader: bool,
-    /// Imported HUDs waiting for the user to confirm the warning.
-    pending_huds: Vec<PreparedMod>,
+    /// Backups of originals moved out of tf/custom, while the restore
+    /// dialog is open.
+    restore_sets: Option<Vec<mods::BackupSet>>,
     checks: Checks,
     /// Results of a tf/custom scan waiting for the user, with each item's
     /// "add" checkbox.
@@ -125,7 +127,7 @@ impl FastloadApp {
             job: None,
             queued_imports: Vec::new(),
             confirm_remove: None,
-            pending_huds: Vec::new(),
+            restore_sets: None,
             checks: Checks::default(),
             scan_results: None,
             casual_preloader: false,
@@ -269,9 +271,21 @@ impl FastloadApp {
         self.material_warnings.clear();
         let plan = library.build_plan();
         let tf_dir = install.tf_dir.clone();
+        let origins: Vec<String> = library
+            .custom_origins()
+            .into_iter()
+            .filter(|name| !mods::is_left_alone(name))
+            .collect();
+        let backup_dir = library.backup_dir();
         self.start_job(ctx, "Applying mods to TF2…", move || {
             let result = plan.run(&tf_dir);
-            JobResult::Built(plan, result)
+            // The mods are in Fastload's VPK now, so their originals would
+            // load twice. Move them to the backup folder.
+            let moved = match &result {
+                Ok(_) => mods::move_originals(&tf_dir, &origins, &backup_dir),
+                Err(_) => Ok(Vec::new()),
+            };
+            JobResult::Built(plan, result, moved)
         });
     }
 
@@ -290,7 +304,7 @@ impl FastloadApp {
                 }
             },
             JobResult::Imported(results) => self.finish_import(results),
-            JobResult::Built(plan, result) => self.finish_build(&plan, result),
+            JobResult::Built(plan, result, moved) => self.finish_build(&plan, result, moved),
         }
         self.check_custom_folder();
         if !self.queued_imports.is_empty() {
@@ -300,7 +314,9 @@ impl FastloadApp {
     }
 
     fn finish_import(&mut self, results: Vec<(PathBuf, anyhow::Result<Vec<PreparedMod>>)>) {
+        let custom = self.install.as_ref().map(|i| i.tf_dir.join("custom"));
         let mut added = Vec::new();
+        let mut skipped_huds = Vec::new();
         let mut errors = Vec::new();
         for (path, result) in results {
             let prepared = match result {
@@ -310,118 +326,141 @@ impl FastloadApp {
                     continue;
                 }
             };
-            // New HUDs wait for the user to confirm; everything else goes in.
-            let (huds, others): (Vec<_>, Vec<_>) = prepared
-                .into_iter()
-                .partition(|p| self.needs_hud_warning(p));
-            self.pending_huds.extend(huds);
-            if let Ok(library) = &mut self.library {
-                match library.add(others) {
-                    Ok(ids) => added.extend(ids),
-                    Err(e) => errors.push(format!("{}: {e:#}", display_name(&path))),
+            // Fastload doesn't manage HUDs: they stay in tf/custom.
+            let (huds, others): (Vec<_>, Vec<_>) =
+                prepared.into_iter().partition(|p| p.kinds.contains(&Kind::Hud));
+            for hud in huds {
+                let _ = std::fs::remove_dir_all(&hud.staged);
+                skipped_huds.push(hud.name);
+            }
+            if others.is_empty() {
+                continue;
+            }
+            let Ok(library) = &mut self.library else { continue };
+            match library.add(others) {
+                Ok(ids) => {
+                    // Added straight from tf/custom: remember it, so Apply can
+                    // move the original out and it doesn't load twice.
+                    let name = display_name(&path);
+                    let from_custom = custom.as_deref() == path.parent();
+                    if from_custom
+                        && !mods::is_left_alone(&name)
+                        && let Err(e) = library.set_custom_origin(&ids, &name)
+                    {
+                        errors.push(format!("{name}: {e:#}"));
+                    }
+                    added.extend(ids);
                 }
+                Err(e) => errors.push(format!("{}: {e:#}", display_name(&path))),
             }
         }
         self.refresh_conflicts();
+
+        let mut notes = Vec::new();
+        match added.len() {
+            0 => {}
+            1 => notes.push("Added 1 mod. Apply to TF2 when you're ready.".to_owned()),
+            n => notes.push(format!("Added {n} mods. Apply to TF2 when you're ready.")),
+        }
+        if !skipped_huds.is_empty() {
+            notes.push(format!(
+                "Skipped {}: Fastload doesn't manage HUDs, so keep {} in tf/custom.",
+                skipped_huds.join(", "),
+                if skipped_huds.len() == 1 { "it" } else { "them" },
+            ));
+        }
         self.status = if !errors.is_empty() {
             Status::error(errors.join("\n"))
-        } else if added.is_empty() {
+        } else if notes.is_empty() {
             None
         } else {
-            Status::ok(match added.len() {
-                1 => "Added 1 mod. Apply to TF2 when you're ready.".to_owned(),
-                n => format!("Added {n} mods. Apply to TF2 when you're ready."),
-            })
+            Status::ok(notes.join(" "))
         };
     }
 
-    /// A HUD needs confirming unless it updates a HUD the user already added.
-    fn needs_hud_warning(&self, prepared: &PreparedMod) -> bool {
-        if !prepared.kinds.contains(&Kind::Hud) {
-            return false;
-        }
-        let Ok(library) = &self.library else {
-            return true;
-        };
-        !library
-            .mods()
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(&prepared.name) && m.kinds.contains(&Kind::Hud))
-    }
+    // ---- Restoring originals moved out of tf/custom ------------------------
 
-    fn hud_warning(&mut self, ctx: &egui::Context) {
-        if self.pending_huds.is_empty() {
-            return;
-        }
-        let names: Vec<String> = self.pending_huds.iter().map(|p| p.name.clone()).collect();
-        let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::unique("hud-warning")).show(ctx, |ui| {
-            ui.set_max_width(460.0);
-            ui.heading(if names.len() == 1 {
-                "This mod is a custom HUD".to_owned()
-            } else {
-                format!("{} of these mods are custom HUDs", names.len())
-            });
-            ui.add_space(4.0);
-            for name in &names {
-                ui.label(RichText::new(name).strong());
-            }
-            ui.add_space(8.0);
-            ui.label("HUDs replace TF2's menus and in-game interface, so they can break things:");
-            ui.add_space(4.0);
-            for line in [
-                "It mixes with any HUD you already have in tf/custom, which usually gives broken \
-                 or overlapping menus. Use one HUD at a time.",
-                "Custom fonts usually don't load from inside a VPK, so text may show in the wrong \
-                 font.",
-                "After a TF2 update, an outdated HUD can hide parts of the interface or crash the \
-                 game at startup. Turn it off and apply again to undo it.",
-                "It overrides other mods that change menus or HUD files, such as main menu tweaks \
-                 or custom damage numbers.",
-            ] {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("•");
-                    ui.label(line);
-                });
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new("Add anyway").strong()).clicked() {
-                    choice = Some(true);
-                }
-                if ui.button("Don't add").clicked() {
-                    choice = Some(false);
-                }
-            });
-        });
-        if modal.should_close() && choice.is_none() {
-            choice = Some(false);
-        }
-
-        let Some(add) = choice else { return };
-        let huds = std::mem::take(&mut self.pending_huds);
-        if add {
-            self.status = match &mut self.library {
-                Ok(library) => match library.add(huds) {
-                    Ok(ids) => Status::ok(format!(
-                        "Added {} HUD{}. Apply to TF2 when you're ready.",
-                        ids.len(),
-                        if ids.len() == 1 { "" } else { "s" }
-                    )),
-                    Err(e) => Status::error(format!("{e:#}")),
-                },
-                Err(_) => None,
-            };
-            self.refresh_conflicts();
+    fn open_restore(&mut self) {
+        let Ok(library) = &self.library else { return };
+        let sets = mods::list_backups(&library.backup_dir());
+        if sets.is_empty() {
+            self.status = Status::ok("There are no originals to restore.");
         } else {
-            for hud in &huds {
-                let _ = std::fs::remove_dir_all(&hud.staged);
-            }
-            self.status = Status::ok(format!("Didn't add {}.", names.join(", ")));
+            self.restore_sets = Some(sets);
         }
     }
 
-    fn finish_build(&mut self, plan: &BuildPlan, result: anyhow::Result<BuildReport>) {
+    fn restore_dialog(&mut self, ctx: &egui::Context) {
+        let Some(sets) = &self.restore_sets else { return };
+        let mut chosen = None;
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("restore-originals")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading("Restore originals to tf/custom");
+            ui.label(
+                RichText::new(
+                    "Applying moves mods that were added from tf/custom here, so they don't \
+                     load twice. Putting them back makes them load from tf/custom again: turn \
+                     them off in Fastload and apply, or both copies load.",
+                )
+                .weak()
+                .small(),
+            );
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (i, set) in sets.iter().enumerate() {
+                    ui.group(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("Moved {}", time_ago(set.when))).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Put back").clicked() {
+                                    chosen = Some(i);
+                                }
+                            });
+                        });
+                        ui.label(RichText::new(set.items.join(", ")).small());
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        if modal.should_close() {
+            close = true;
+        }
+
+        if let Some(i) = chosen
+            && let Some(install) = &self.install
+        {
+            let set = sets[i].clone();
+            self.status = match mods::restore(&set, &install.tf_dir) {
+                Ok((restored, kept)) if kept.is_empty() => {
+                    Status::ok(format!("Put back in tf/custom: {}.", restored.join(", ")))
+                }
+                Ok((restored, kept)) => Status::error(format!(
+                    "Put back: {}. Left in the backup because tf/custom already has \
+                     something with the same name: {}.",
+                    if restored.is_empty() { "nothing".to_owned() } else { restored.join(", ") },
+                    kept.join(", ")
+                )),
+                Err(e) => Status::error(format!("Couldn't restore: {e:#}")),
+            };
+            self.restore_sets = None;
+            self.check_custom_folder();
+        } else if close {
+            self.restore_sets = None;
+        }
+    }
+
+    fn finish_build(
+        &mut self,
+        plan: &BuildPlan,
+        result: anyhow::Result<BuildReport>,
+        moved: anyhow::Result<Vec<String>>,
+    ) {
         let report = match result {
             Ok(report) => report,
             Err(e) => {
@@ -447,6 +486,26 @@ impl FastloadApp {
                 format_bytes(report.bytes),
             ))
         };
+        match moved {
+            Ok(moved) if !moved.is_empty() => {
+                let text = format!(
+                    "{} Moved {} out of tf/custom so {} load twice: {}. Restore originals puts \
+                     them back.",
+                    self.status.as_ref().map_or("", |s| s.text.as_str()),
+                    if moved.len() == 1 { "1 original" } else { "the originals" },
+                    if moved.len() == 1 { "it doesn't" } else { "they don't" },
+                    moved.join(", "),
+                );
+                self.status = Status::ok(text);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.status = Status::error(format!(
+                    "Applied, but couldn't move the originals out of tf/custom, so they may \
+                     load twice: {e:#}"
+                ));
+            }
+        }
     }
 
     // ---- Compatibility checks ---------------------------------------------
@@ -551,9 +610,9 @@ impl FastloadApp {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Adding copies each mod into Fastload. The original stays in tf/custom and \
-                     keeps loading too, so remove it from there once you've switched, or both \
-                     copies load.",
+                    "Adding copies each mod into Fastload. When you apply, Fastload moves the \
+                     originals out of tf/custom into a backup so they don't load twice. \
+                     Restore originals puts them back.",
                 )
                 .weak()
                 .small(),
@@ -671,6 +730,13 @@ impl FastloadApp {
                 {
                     self.scan_custom();
                 }
+                if ui
+                    .add_enabled(can_scan, egui::Button::new("Restore originals…"))
+                    .on_hover_text("Put mods that Apply moved out of tf/custom back there")
+                    .clicked()
+                {
+                    self.open_restore();
+                }
             });
         });
         if let Some(error) = &self.checks.error {
@@ -716,9 +782,15 @@ impl FastloadApp {
             .show(ui, |ui| {
                 let count = mods.len();
                 for (index, m) in mods.iter().enumerate() {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let row = egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            // Drag the grip to move the mod; the payload is its id.
+                            let grip_id = egui::Id::unique(("mod-drag", m.id.as_str()));
+                            ui.dnd_drag_source(grip_id, m.id.clone(), drag_grip)
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::Grab)
+                                .on_hover_text("Drag to change the order");
                             let mut enabled = m.enabled;
                             if ui
                                 .checkbox(&mut enabled, "")
@@ -829,6 +901,31 @@ impl FastloadApp {
                             );
                         });
                     });
+
+                    // Dropping a mod on this row puts it above or below it,
+                    // depending on which half the pointer is over.
+                    let rect = row.response.rect;
+                    let pointer_y = ui.ctx().pointer_interact_pos().map_or(rect.center().y, |p| p.y);
+                    let above = pointer_y < rect.center().y;
+                    if row.response.dnd_hover_payload::<String>().is_some() {
+                        let y = if above { rect.top() - 2.0 } else { rect.bottom() + 2.0 };
+                        ui.painter().hline(rect.x_range(), y, egui::Stroke::new(2.0, ACCENT));
+                    }
+                    if let Some(dragged) = row.response.dnd_release_payload::<String>() {
+                        let from = mods.iter().position(|other| other.id == *dragged);
+                        let mut to = if above { index } else { index + 1 };
+                        if let Some(from) = from {
+                            if from < to {
+                                to -= 1;
+                            }
+                            if from != to {
+                                let id = (*dragged).clone();
+                                action = Some(Box::new(move |app: &mut Self| {
+                                    app.change_library(|l| l.move_to(&id, to));
+                                }));
+                            }
+                        }
+                    }
                 }
             });
 
@@ -982,7 +1079,7 @@ impl eframe::App for FastloadApp {
         });
 
         self.particle_picker(&ctx);
-        self.hud_warning(&ctx);
+        self.restore_dialog(&ctx);
         self.scan_dialog(&ctx);
         self.paint_drop_hint(&ctx);
     }
@@ -1102,6 +1199,37 @@ fn kind_tag(ui: &mut egui::Ui, kind: Kind) {
         })
         .response
         .on_hover_text(kind.description());
+}
+
+/// "just now", "5 minutes ago", "3 days ago".
+fn time_ago(unix: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let secs = now.saturating_sub(unix);
+    let (n, unit) = match secs {
+        0..60 => return "just now".to_owned(),
+        60..3600 => (secs / 60, "minute"),
+        3600..86400 => (secs / 3600, "hour"),
+        _ => (secs / 86400, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+/// The six-dot handle at the start of each mod row.
+fn drag_grip(ui: &mut egui::Ui) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(12.0, 22.0), egui::Sense::hover());
+    let color = if response.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    for row in 0..3 {
+        for col in 0..2 {
+            let center = rect.center() + egui::vec2(col as f32 * 5.0 - 2.5, row as f32 * 5.0 - 5.0);
+            ui.painter().circle_filled(center, 1.5, color);
+        }
+    }
 }
 
 fn display_name(path: &Path) -> String {

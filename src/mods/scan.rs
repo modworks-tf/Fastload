@@ -22,6 +22,21 @@ const GENERATED_PREFIXES: &[&str] = &[
     "zz_run_preloader",
 ];
 
+/// Whether Fastload should never touch this `tf/custom` entry: tool output,
+/// files TF2 makes itself (the workshop folder, readme.txt, sound caches),
+/// and configs other apps manage (mastercomfig and anything "comfig",
+/// _VenomCrosshairsConfig).
+pub fn is_left_alone(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.starts_with('.')
+        || GENERATED_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || lower == "workshop"
+        || lower == "readme.txt"
+        || lower == "_venomcrosshairsconfig"
+        || lower.contains("comfig")
+        || lower.ends_with(".cache")
+}
+
 /// A mod in `tf/custom` that isn't in the library.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unmanaged {
@@ -57,7 +72,7 @@ pub fn scan_custom(tf_dir: &Path, library: &Library) -> Result<Vec<Unmanaged>> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let lower = file_name.to_ascii_lowercase();
-        if lower.starts_with('.') || GENERATED_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        if is_left_alone(&file_name) {
             continue;
         }
 
@@ -84,9 +99,19 @@ pub fn scan_custom(tf_dir: &Path, library: &Library) -> Result<Vec<Unmanaged>> {
     Ok(found)
 }
 
+/// HUDs stay in tf/custom: Fastload doesn't manage them.
+fn is_hud_path(path: &str) -> bool {
+    path.starts_with("resource/ui/") || path == "scripts/hudlayout.res"
+}
+
 fn folder_has_content(dir: &Path) -> Result<bool> {
     let mut roots = Vec::new();
     find_content_roots(dir, MAX_DEPTH, &mut roots)?;
+    for root in &roots {
+        if walk_files(root)?.iter().any(|(path, _)| is_hud_path(path)) {
+            return Ok(false);
+        }
+    }
     // Only real files count. TF2's own custom/workshop folder, for example,
     // holds nothing but a generated sound/sound.cache.
     for root in &roots {
@@ -104,7 +129,9 @@ fn folder_has_content(dir: &Path) -> Result<bool> {
 
 fn vpk_has_content(path: &Path) -> bool {
     VpkReader::open(path).is_ok_and(|vpk| {
-        vpk.paths()
-            .any(|p| p.contains('/') && p.split('/').next().is_some_and(is_root_folder))
+        !vpk.paths().any(is_hud_path)
+            && vpk
+                .paths()
+                .any(|p| p.contains('/') && p.split('/').next().is_some_and(is_root_folder))
     })
 }

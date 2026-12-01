@@ -168,7 +168,8 @@ fn copy_tree(from: &Path, to: &Path, files: &mut usize, bytes: &mut u64) -> Resu
     fs::create_dir_all(to)?;
     for entry in sorted_entries(from)? {
         let name = file_name(&entry);
-        if name.starts_with('.') {
+        // Dotfiles, and sound caches, which TF2 makes itself at launch.
+        if name.starts_with('.') || name.to_ascii_lowercase().ends_with(".cache") {
             continue;
         }
         let target = to.join(&name);
@@ -206,6 +207,8 @@ fn prepare_vpk(staging: &Path, path: &Path, source: &str) -> Result<PreparedMod>
     let content: Vec<&str> = reader
         .paths()
         .filter(|p| p.split('/').next().is_some_and(is_root_folder) && p.contains('/'))
+        // TF2 makes sound caches itself at launch.
+        .filter(|p| !p.ends_with(".cache"))
         .collect();
     if content.is_empty() {
         bail!(

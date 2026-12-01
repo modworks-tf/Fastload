@@ -17,6 +17,7 @@ mod build;
 mod import;
 mod particles;
 mod preload;
+mod originals;
 mod scan;
 use particles::Layer;
 pub use particles::{EffectChoices, EffectOption, ParticlePreview, Selections};
@@ -28,7 +29,8 @@ pub use build::{
     BuildPlan, BuildReport, Conflicts, ModConflicts, OUTPUT_NAME, casual_preloader_installed,
 };
 pub use import::{PreparedMod, prepare_import};
-pub use scan::{Unmanaged, scan_custom};
+pub use originals::{BackupSet, list_backups, move_originals, restore};
+pub use scan::{Unmanaged, is_left_alone, scan_custom};
 
 use std::fmt;
 use std::fs;
@@ -144,6 +146,10 @@ pub struct Mod {
     pub kinds: Vec<Kind>,
     #[serde(default, skip_serializing_if = "Selections::is_empty")]
     pub particles: Selections,
+    /// The folder or VPK in `tf/custom` this mod was added from, if any.
+    /// Applying moves that original out of `tf/custom` so it doesn't load twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_origin: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -324,6 +330,7 @@ impl Library {
                         bytes: p.bytes,
                         kinds: p.kinds,
                         particles: Selections::new(),
+                        custom_origin: None,
                     };
                     // Keep several mods from one import in their own order.
                     self.mods.insert(i.min(self.mods.len()), m);
@@ -333,6 +340,28 @@ impl Library {
         }
         self.save()?;
         Ok(ids)
+    }
+
+    /// Records that these mods were added from `name` in `tf/custom`.
+    pub fn set_custom_origin(&mut self, ids: &[String], name: &str) -> Result<()> {
+        for m in self.mods.iter_mut().filter(|m| ids.contains(&m.id)) {
+            m.custom_origin = Some(name.to_owned());
+        }
+        self.save()
+    }
+
+    /// The `tf/custom` items the library's mods were added from.
+    pub fn custom_origins(&self) -> Vec<String> {
+        let mut names: Vec<String> =
+            self.mods.iter().filter_map(|m| m.custom_origin.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Where originals moved out of `tf/custom` are kept, next to the library.
+    pub fn backup_dir(&self) -> PathBuf {
+        self.root.parent().unwrap_or(&self.root).join("tf-custom-backups")
     }
 
     /// Removes a mod and deletes its files from the library.
@@ -508,7 +537,9 @@ pub(crate) fn walk_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
             fs::read_dir(&current).with_context(|| format!("can't read {}", current.display()))?
         {
             let item = item?;
-            if item.file_name().to_string_lossy().starts_with('.') {
+            let name = item.file_name().to_string_lossy().to_ascii_lowercase();
+            // Dotfiles, and sound caches, which TF2 makes itself at launch.
+            if name.starts_with('.') || name.ends_with(".cache") {
                 continue;
             }
             let path = item.path();
