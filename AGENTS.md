@@ -45,7 +45,7 @@ binary (`src/main.rs` and `src/app/`: the egui window).
 | `src/mods/import.rs` | Turns a folder, `.zip` or `.vpk` into mods. The slow part runs off the UI thread. |
 | `src/mods/build.rs` | Conflicts between mods, and building the enabled mods into `tf/custom/_fastload_dir.vpk`. |
 | `src/mods/particles.rs` | Particle previews and per-effect choices used by Apply and the Particles tab. |
-| `src/mods/preload.rs` | Registers merged particle collections in TF2's particle manifest. The project owner maintains it. |
+| `src/mods/preload.rs` | Registers merged particle collections in TF2's particle manifest. |
 | `src/mods/scan.rs` | Finds unmanaged mods in `tf/custom`, and which names are left alone. |
 | `src/mods/originals.rs` | Moves imported originals out of `tf/custom` into a backup on Apply, and restores them. |
 | `src/check/` | The compatibility checker: missing textures and materials, broken models, wrong paths. `vmt.rs` and `mdl.rs` are minimal parsers. |
