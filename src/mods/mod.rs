@@ -414,6 +414,48 @@ impl Library {
         Ok(())
     }
 
+    /// Applies several particle choices and saves once. Each pick is
+    /// (mod id, collection path, effect name, removal, selected), with the
+    /// same meaning as in [`Self::select_particle`]. Nothing changes if
+    /// saving fails.
+    pub fn select_particles(&mut self, picks: &[(String, String, String, bool, bool)]) -> Result<()> {
+        let old: Vec<Selections> = self.mods.iter().map(|m| m.particles.clone()).collect();
+        let restore = |library: &mut Self| {
+            for (m, particles) in library.mods.iter_mut().zip(old.iter().cloned()) {
+                m.particles = particles;
+            }
+        };
+        for (id, path, name, removal, selected) in picks {
+            let i = match self.index_of(id) {
+                Ok(i) => i,
+                Err(e) => {
+                    restore(self);
+                    return Err(e);
+                }
+            };
+            let selections = &mut self.mods[i].particles;
+            let picks = selections.entry(path.clone()).or_default();
+            let (set, keep) = if *removal {
+                (&mut picks.removed, *selected)
+            } else {
+                (&mut picks.disabled, !*selected)
+            };
+            if keep {
+                set.insert(name.clone());
+            } else {
+                set.remove(name);
+            }
+            if picks.disabled.is_empty() && picks.removed.is_empty() {
+                selections.remove(path);
+            }
+        }
+        if let Err(error) = self.save() {
+            restore(self);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn rename(&mut self, id: &str, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() {

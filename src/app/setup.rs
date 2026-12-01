@@ -146,7 +146,7 @@ impl FastloadApp {
             style::card(false, true).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("No mods to import").strong());
+                    ui.label(RichText::new("Couldn't find any mods").strong());
                     ui.label(
                         RichText::new(
                             "There's nothing in tf/custom that Fastload manages yet. You can \
@@ -160,16 +160,19 @@ impl FastloadApp {
                 });
             });
             ui.add_space(16.0);
-            if ui.add(style::primary_button("Finish")).clicked() {
+            if ui.add(style::primary_button("Next")).clicked() {
                 finish = Some(Vec::new());
             }
         } else {
             ui.label(
-                RichText::new(format!(
-                    "Fastload found {} {} in tf/custom. Import them to manage them here?",
-                    found.len(),
-                    if found.len() == 1 { "mod" } else { "mods" }
-                ))
+                RichText::new(if found.len() == 1 {
+                    "Fastload found 1 mod in tf/custom. Import it to manage it here?".to_owned()
+                } else {
+                    format!(
+                        "Fastload found {} mods in tf/custom. Import them to manage them here?",
+                        found.len()
+                    )
+                })
                 .color(style::TEXT),
             );
             ui.add_space(6.0);

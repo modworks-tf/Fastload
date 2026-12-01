@@ -605,3 +605,33 @@ fn scan_handles_a_missing_custom_folder() {
     fs::create_dir_all(&tf).unwrap();
     assert!(scan_custom(&tf, &library).unwrap().is_empty());
 }
+
+#[test]
+fn saves_many_particle_choices_at_once() {
+    let (dir, mut library) = new_library();
+    let src = dir.path().join("Booms");
+    write(&src, "particles/explosion.pcf", "pcf");
+    import(&mut library, &src);
+    let pick = |name: &str, removal: bool, selected: bool| {
+        ("booms".to_owned(), "particles/explosion.pcf".to_owned(), name.to_owned(), removal, selected)
+    };
+
+    library
+        .select_particles(&[pick("big_boom", false, false), pick("old_smoke", true, true)])
+        .unwrap();
+    let choices = &library.get("booms").unwrap().particles["particles/explosion.pcf"];
+    assert!(choices.disabled.contains("big_boom"));
+    assert!(choices.removed.contains("old_smoke"));
+    let reopened = Library::open(library.root()).unwrap();
+    assert_eq!(reopened.get("booms").unwrap().particles, library.get("booms").unwrap().particles);
+
+    // Undoing both leaves no entry for the file.
+    library
+        .select_particles(&[pick("big_boom", false, true), pick("old_smoke", true, false)])
+        .unwrap();
+    assert!(library.get("booms").unwrap().particles.is_empty());
+    // An unknown mod part-way through changes nothing.
+    let bad = [pick("big_boom", false, false), ("nope".into(), "x".into(), "y".into(), false, true)];
+    assert!(library.select_particles(&bad).is_err());
+    assert!(library.get("booms").unwrap().particles.is_empty());
+}

@@ -103,6 +103,9 @@ pub struct FastloadApp {
     renaming: Option<(String, String)>,
     /// Focus the rename box on the next frame.
     focus_rename: bool,
+    /// Whether TF2 is running (Apply can't replace files it has open).
+    tf2_running: bool,
+    tf2_checked: Option<std::time::Instant>,
     casual_preloader: bool,
     /// Backups of originals moved out of tf/custom, while the restore
     /// dialog is open.
@@ -114,6 +117,9 @@ pub struct FastloadApp {
     page: Page,
     /// Filters the mod list by name or label.
     search: String,
+    /// The Particles tab's view and search box.
+    particle_mode: particle_picker::ParticleMode,
+    particle_search: String,
     filter: Option<Filter>,
     logo: egui::TextureHandle,
     /// The first-run setup, while it's showing.
@@ -158,6 +164,8 @@ impl FastloadApp {
         let mut app = Self {
             page: Page::Mods,
             search: String::new(),
+            particle_mode: Default::default(),
+            particle_search: String::new(),
             filter: None,
             logo,
             setup,
@@ -173,6 +181,8 @@ impl FastloadApp {
             confirm_remove: None,
             renaming: None,
             focus_rename: false,
+            tf2_running: false,
+            tf2_checked: None,
             restore_sets: None,
             checks: Checks::default(),
             scan_results: None,
@@ -711,7 +721,7 @@ impl FastloadApp {
                         {
                             self.detect_again();
                         }
-                        if ui.small_button("Change…").clicked() {
+                        if ui.small_button("Change").clicked() {
                             self.choose_tf2_folder();
                         }
                         if ui.small_button("Open").clicked() {
@@ -730,7 +740,7 @@ impl FastloadApp {
                 }
                 None => {
                     ui.label(RichText::new("wasn't found automatically").color(ERR_COLOR));
-                    if ui.small_button("Choose folder…").clicked() {
+                    if ui.small_button("Choose folder").clicked() {
                         self.choose_tf2_folder();
                     }
                     if ui.small_button("Detect again").clicked() {
@@ -754,7 +764,7 @@ impl FastloadApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.menu_button(RichText::new("Add mods").strong(), |ui| {
-                        if ui.button("Folders…").clicked() {
+                        if ui.button("Folder").clicked() {
                             ui.close();
                             if let Some(dirs) =
                                 rfd::FileDialog::new().set_title("Add mod folders").pick_folders()
@@ -762,7 +772,7 @@ impl FastloadApp {
                                 self.import(ui.ctx(), dirs);
                             }
                         }
-                        if ui.button(".zip or .vpk files…").clicked() {
+                        if ui.button(".zip or .vpk").clicked() {
                             ui.close();
                             if let Some(files) = rfd::FileDialog::new()
                                 .set_title("Add mods")
@@ -786,6 +796,16 @@ impl FastloadApp {
         });
         if let Some(error) = &self.checks.error {
             ui.label(RichText::new(error).color(ERR_COLOR).small());
+        }
+        if self.casual_preloader {
+            ui.label(
+                RichText::new(
+                    "Casual Preloader's VPK is also in tf/custom. Its mods load too; \
+                     Fastload's take priority where both change the same file.",
+                )
+                .color(WARN_COLOR)
+                .small(),
+            );
         }
     }
 
@@ -1129,7 +1149,7 @@ impl FastloadApp {
         let count = self.library.as_ref().map_or(0, |l| l.mods().len());
         egui::Panel::left("nav")
             .resizable(false)
-            .exact_size(170.0)
+            .exact_size(190.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
@@ -1137,8 +1157,7 @@ impl FastloadApp {
                     .inner_margin(egui::Margin::symmetric(10, 14)),
             )
             .show(ui, |ui| {
-                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(34.0, 34.0)));
-                ui.add_space(14.0);
+                ui.add_space(4.0);
                 for (page, label, badge) in [
                     (Page::Mods, "Mods", Some(count)),
                     (Page::Particles, "Particles", None),
@@ -1153,6 +1172,9 @@ impl FastloadApp {
                         self.page = page;
                     }
                 }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    self.apply_panel(ui);
+                });
             });
     }
 
@@ -1191,7 +1213,7 @@ impl FastloadApp {
                         self.scan_custom();
                     }
                     if ui
-                        .add_enabled(ready, egui::Button::new("Restore originals…"))
+                        .add_enabled(ready, egui::Button::new("Restore originals"))
                         .on_hover_text("Put mods that Apply moved out of tf/custom back there")
                         .clicked()
                     {
@@ -1234,61 +1256,57 @@ impl FastloadApp {
         });
     }
 
-    fn apply_bar(&mut self, ui: &mut egui::Ui) {
+    /// The bottom of the sidebar: the Apply button, whether TF2 is up to
+    /// date, and the last message. Drawn bottom-up.
+    fn apply_panel(&mut self, ui: &mut egui::Ui) {
         let Ok(library) = &self.library else { return };
         let needs_build = library.needs_build();
         let on = library.mods().iter().filter(|m| m.enabled).count();
-        if !self.material_warnings.is_empty() {
-            ui.collapsing(format!("{} unresolved particle material references", self.material_warnings.len()), |ui| {
-                egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
-                    for warning in &self.material_warnings { ui.label(warning); }
-                });
-            });
+        let width = ui.available_width();
+
+        if let Some(job) = &self.job {
+            ui.label(RichText::new(&job.label).color(style::TEXT_WEAK).small());
+            ui.spinner();
+        } else {
+            let blocked = if self.install.is_none() {
+                Some("Find TF2 first")
+            } else if self.tf2_running {
+                Some("Close TF2 to apply")
+            } else {
+                None
+            };
+            let button = if needs_build {
+                style::primary_button("Apply")
+            } else {
+                style::secondary_button("Apply")
+            }
+            .min_size(egui::vec2(width, 34.0));
+            let response = ui
+                .add_enabled(blocked.is_none(), button)
+                .on_hover_text("Build the mods that are on into one VPK in tf/custom")
+                .on_disabled_hover_text(blocked.unwrap_or_default());
+            if response.clicked() {
+                self.build(ui.ctx());
+            }
+            let (text, color) = match blocked {
+                Some(why) => (why.to_owned(), WARN_COLOR),
+                None if needs_build => ("Changes not applied yet".to_owned(), WARN_COLOR),
+                None => (format!("Up to date · {on} on"), OK_COLOR),
+            };
+            ui.label(RichText::new(text).color(color).small());
         }
 
-        ui.horizontal(|ui| {
-            if let Some(job) = &self.job {
-                ui.spinner();
-                ui.label(RichText::new(&job.label).color(style::TEXT_WEAK));
+        // The last message, kept short; hover for all of it.
+        if let Some(status) = &self.status {
+            ui.add_space(4.0);
+            let color = if status.is_error { ERR_COLOR } else { style::TEXT_WEAK };
+            let short: String = if status.text.chars().count() > 150 {
+                status.text.chars().take(147).chain("...".chars()).collect()
             } else {
-                let can_apply = self.install.is_some();
-                let button = if needs_build {
-                    style::primary_button("Apply")
-                } else {
-                    style::secondary_button("Apply")
-                };
-                if ui
-                    .add_enabled(can_apply, button)
-                    .on_hover_text("Build the mods that are on into one VPK in tf/custom")
-                    .clicked()
-                {
-                    self.build(ui.ctx());
-                }
-                ui.add_space(4.0);
-                if self.install.is_none() {
-                    ui.label(RichText::new("Find TF2 first").color(style::TEXT_WEAK));
-                } else if needs_build {
-                    ui.label(RichText::new("Changes not applied yet").color(WARN_COLOR));
-                } else {
-                    ui.label(RichText::new(format!("Up to date · {on} on")).color(OK_COLOR));
-                }
-            }
-            // The last message, shortened to fit; hover for all of it.
-            if let Some(status) = &self.status {
-                ui.add_space(8.0);
-                let color = if status.is_error { ERR_COLOR } else { style::TEXT_WEAK };
-                ui.add(egui::Label::new(RichText::new(&status.text).color(color)).truncate());
-            }
-        });
-        if self.casual_preloader {
-            ui.label(
-                RichText::new(
-                    "Casual Preloader's VPK is also in tf/custom. Its mods load too; \
-                     Fastload's take priority where both change the same file.",
-                )
-                .color(WARN_COLOR)
-                .small(),
-            );
+                status.text.clone()
+            };
+            ui.add(egui::Label::new(RichText::new(short).color(color).small()).wrap())
+                .on_hover_text(&status.text);
         }
     }
 
@@ -1339,6 +1357,13 @@ impl eframe::App for FastloadApp {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
         self.update_checks(&ctx);
+        // See every couple of seconds whether TF2 is running.
+        const TF2_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+        if self.tf2_checked.is_none_or(|t| t.elapsed() >= TF2_CHECK_EVERY) {
+            self.tf2_running = tf2::is_running();
+            self.tf2_checked = Some(std::time::Instant::now());
+        }
+        ctx.request_repaint_after(TF2_CHECK_EVERY);
 
         if self.setup.is_some() {
             self.setup_screen(ui);
@@ -1347,14 +1372,6 @@ impl eframe::App for FastloadApp {
         self.handle_dropped_files(&ctx);
 
         self.sidebar(ui);
-        egui::Panel::bottom("apply")
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(style::SIDEBAR)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
-            )
-            .show(ui, |ui| self.apply_bar(ui));
 
         egui::CentralPanel::default()
             .frame(

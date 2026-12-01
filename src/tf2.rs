@@ -129,6 +129,63 @@ pub fn detect() -> Option<Tf2Install> {
         })
 }
 
+/// TF2's executables (64-bit, 32-bit, Linux).
+const GAME_EXES: &[&str] = &["tf_win64.exe", "tf.exe", "tf_linux64"];
+
+/// Whether TF2 is running. Fastload can't replace its VPK while the game
+/// has it open.
+pub fn is_running() -> bool {
+    running_processes()
+        .iter()
+        .any(|name| GAME_EXES.contains(&name.as_str()))
+}
+
+/// Lowercase executable names of the running processes.
+#[cfg(windows)]
+fn running_processes() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut names = Vec::new();
+    // SAFETY: plain Win32 calls; the entry struct is zeroed with its size set
+    // as the API requires, and the snapshot handle is closed before returning.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return names;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            names.push(String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase());
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    names
+}
+
+#[cfg(not(windows))]
+fn running_processes() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect()
+}
+
 fn detect_via_steam() -> Option<PathBuf> {
     let steam = steamlocate::SteamDir::locate().ok()?;
     let (app, library) = steam.find_app(TF2_APP_ID).ok()??;
@@ -248,6 +305,12 @@ mod tests {
             resolve_user_choice(root.path()),
             Err(InvalidReason::MissingFile("gameinfo.txt"))
         ));
+    }
+
+    #[test]
+    fn lists_running_processes() {
+        // This test process itself is running.
+        assert!(!running_processes().is_empty());
     }
 
     /// Run with `cargo test -- --ignored` on a machine with TF2 installed.
