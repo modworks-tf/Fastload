@@ -97,6 +97,8 @@ pub struct BuildReport {
     /// Nothing was turned on, so the old VPK (if any) was removed.
     pub removed: bool,
     pub missing_materials: Vec<String>,
+    /// Whether `gameinfo.txt` was changed from stock to the casual patch.
+    pub gameinfo_patched: bool,
 }
 
 impl BuildPlan {
@@ -184,6 +186,15 @@ impl BuildPlan {
             }
         }
 
+        // Casual mode: weaken sv_pure so custom assets can stay loaded on
+        // Valve servers. Only runs when we actually installed content (or
+        // already had the patch from a previous Apply).
+        let gameinfo_patched = if removed {
+            false
+        } else {
+            super::gameinfo::ensure_patched(tf_dir)?
+        };
+
         Ok(BuildReport {
             mods: self.layers.len(),
             files: writer.len(),
@@ -191,6 +202,7 @@ impl BuildPlan {
             bytes,
             removed,
             missing_materials,
+            gameinfo_patched,
         })
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::mods::gameinfo::write_test_gameinfo;
 use crate::mods::{Library, OUTPUT_NAME, prepare_import};
 use crate::vpk::{VpkReader, VpkWriter};
 use std::{fs, path::Path};
@@ -93,6 +94,7 @@ fn apply_merges_selected_edits_against_stock_and_preserves_shared_children() {
     let dir = tempfile::tempdir().unwrap();
     let tf = dir.path().join("tf");
     fs::create_dir(&tf).unwrap();
+    write_test_gameinfo(&tf);
     let mut stock = VpkWriter::new();
     stock.add_bytes(MANIFEST, STOCK_MANIFEST).unwrap();
     stock
@@ -176,6 +178,7 @@ fn apply_registers_particles_without_map_setup_and_upgrades_old_installs() {
     let temp = tempfile::tempdir().unwrap();
     let tf = temp.path().join("tf");
     fs::create_dir(&tf).unwrap();
+    write_test_gameinfo(&tf);
     let mut stock = VpkWriter::new();
     stock.add_bytes(MANIFEST, STOCK_MANIFEST).unwrap();
     stock
@@ -323,6 +326,7 @@ fn new_collection_can_be_deselected_without_dropping_its_materials() {
     let dir = tempfile::tempdir().unwrap();
     let tf = dir.path().join("tf");
     fs::create_dir(&tf).unwrap();
+    write_test_gameinfo(&tf);
     let mut stock = VpkWriter::new();
     stock.add_bytes(MANIFEST, STOCK_MANIFEST).unwrap();
     stock
@@ -364,6 +368,7 @@ fn valve_reads_merged_real_explosion_effects() {
     let temp = tempfile::tempdir().unwrap();
     let fake = temp.path().join("tf");
     fs::create_dir(&fake).unwrap();
+    write_test_gameinfo(&fake);
     let mut writer = VpkWriter::new();
     writer
         .add_bytes(MANIFEST, archive.read(MANIFEST).unwrap())

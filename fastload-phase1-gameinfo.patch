@@ -1,0 +1,396 @@
+diff --git a/src/app.rs b/src/app.rs
+index 41e9cc2..dd35128 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -622,13 +622,18 @@ impl FastloadApp {
+             Status::ok("No custom files to apply. Fastload's VPK was removed from TF2.")
+         } else {
+             self.material_warnings = report.missing_materials;
+-            Status::ok(format!(
+-                "Applied {} {} ({} files, {}). Launch TF2 normally to load your mods.",
++            let mut msg = format!(
++                "Applied {} {} ({} files, {}).",
+                 report.mods,
+                 if report.mods == 1 { "mod" } else { "mods" },
+                 report.files,
+                 format_bytes(report.bytes),
+-            ))
++            );
++            if report.gameinfo_patched {
++                msg.push_str(" gameinfo.txt patched for casual.");
++            }
++            msg.push_str(" Launch TF2, load an offline map once, then join casual.");
++            Status::ok(msg)
+         };
+         match moved {
+             Ok(moved) if !moved.is_empty() => {
+@@ -1325,6 +1330,47 @@ impl FastloadApp {
+                 });
+             });
+ 
++            style::section(ui, "Casual (gameinfo.txt)");
++            style::card(false, true).show(ui, |ui| {
++                ui.set_width(ui.available_width());
++                ui.label(
++                    RichText::new(
++                        "Apply patches tf/gameinfo.txt so custom assets can stay loaded on \
++                         Valve casual servers. A backup is kept so you can undo it.",
++                    )
++                    .color(style::TEXT_WEAK),
++                );
++                ui.add_space(4.0);
++                let ready = self.install.is_some() && self.job.is_none();
++                let status_text = match self.install.as_ref() {
++                    Some(install) => match mods::gameinfo::state(&install.tf_dir) {
++                        Ok(mods::GameinfoState::Patched) => "Patched for casual",
++                        Ok(mods::GameinfoState::Stock) => "Stock (not patched yet)",
++                        Ok(mods::GameinfoState::Unknown) => "Changed by something else",
++                        Err(_) => "Can't read gameinfo.txt",
++                    },
++                    None => "No TF2 folder",
++                };
++                ui.label(RichText::new(status_text).color(style::TEXT_WEAK).small());
++                ui.add_space(2.0);
++                if ui
++                    .add_enabled(
++                        ready && mods::gameinfo::has_backup(),
++                        egui::Button::new("Restore gameinfo.txt"),
++                    )
++                    .on_hover_text("Put the original gameinfo.txt back")
++                    .clicked()
++                {
++                    if let Some(install) = &self.install {
++                        self.status = match mods::gameinfo::restore(&install.tf_dir) {
++                            Ok(true) => Status::ok("Restored the original gameinfo.txt."),
++                            Ok(false) => Status::ok("No gameinfo.txt backup to restore."),
++                            Err(e) => Status::error(format!("Couldn't restore gameinfo.txt: {e:#}")),
++                        };
++                    }
++                }
++            });
++
+             if let Ok(library) = &self.library {
+                 let root = library.root().to_path_buf();
+                 style::section(ui, "Library");
+diff --git a/src/mods/build.rs b/src/mods/build.rs
+index 9fa76a1..fb23f1b 100644
+--- a/src/mods/build.rs
++++ b/src/mods/build.rs
+@@ -97,6 +97,8 @@ pub struct BuildReport {
+     /// Nothing was turned on, so the old VPK (if any) was removed.
+     pub removed: bool,
+     pub missing_materials: Vec<String>,
++    /// Whether `gameinfo.txt` was changed from stock to the casual patch.
++    pub gameinfo_patched: bool,
+ }
+ 
+ impl BuildPlan {
+@@ -184,6 +186,15 @@ impl BuildPlan {
+             }
+         }
+ 
++        // Casual mode: weaken sv_pure so custom assets can stay loaded on
++        // Valve servers. Only runs when we actually installed content (or
++        // already had the patch from a previous Apply).
++        let gameinfo_patched = if removed {
++            false
++        } else {
++            super::gameinfo::ensure_patched(tf_dir)?
++        };
++
+         Ok(BuildReport {
+             mods: self.layers.len(),
+             files: writer.len(),
+@@ -191,6 +202,7 @@ impl BuildPlan {
+             bytes,
+             removed,
+             missing_materials,
++            gameinfo_patched,
+         })
+     }
+ }
+diff --git a/src/mods/gameinfo.rs b/src/mods/gameinfo.rs
+new file mode 100644
+index 0000000..94582aa
+--- /dev/null
++++ b/src/mods/gameinfo.rs
+@@ -0,0 +1,206 @@
++//! Patch `tf/gameinfo.txt` so custom assets can survive Valve casual servers.
++//!
++//! Changing `type multiplayer_only` to `type singleplayer_only` weakens large
++//! parts of multiplayer `sv_pure`. Fastload does this as part of Apply and
++//! keeps a backup so the user can restore the original file.
++
++use std::fs;
++use std::path::{Path, PathBuf};
++
++use anyhow::{Context, Result, bail, ensure};
++
++const FILE_NAME: &str = "gameinfo.txt";
++const BACKUP_NAME: &str = "gameinfo.txt";
++
++const STOCK: &str = "type multiplayer_only";
++const PATCHED: &str = "type singleplayer_only";
++
++/// Whether `gameinfo.txt` is in the stock or patched state.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum State {
++    /// Still has `type multiplayer_only`.
++    Stock,
++    /// Already has `type singleplayer_only`.
++    Patched,
++    /// Neither line is present (user or another tool changed it).
++    Unknown,
++}
++
++/// Path to TF2's `gameinfo.txt`.
++pub fn path(tf_dir: &Path) -> PathBuf {
++    tf_dir.join(FILE_NAME)
++}
++
++/// Where Fastload keeps the original `gameinfo.txt`.
++///
++/// Lives under the same root as the mod library (`%APPDATA%\Fastload` on
++/// Windows), so a Steam "Verify integrity" does not delete the backup.
++pub fn backup_dir() -> Option<PathBuf> {
++    if let Some(dir) = std::env::var_os("FASTLOAD_SETTINGS") {
++        return Some(PathBuf::from(dir).join("gameinfo-backup"));
++    }
++    let base = if cfg!(windows) {
++        PathBuf::from(std::env::var_os("APPDATA")?).join("Fastload")
++    } else if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
++        PathBuf::from(xdg).join("fastload")
++    } else {
++        PathBuf::from(std::env::var_os("HOME")?).join(".local/share/fastload")
++    };
++    Some(base.join("gameinfo-backup"))
++}
++
++fn backup_path() -> Result<PathBuf> {
++    let dir = backup_dir().context("can't find a place to keep the gameinfo.txt backup")?;
++    Ok(dir.join(BACKUP_NAME))
++}
++
++/// Read the current state of `tf/gameinfo.txt`.
++pub fn state(tf_dir: &Path) -> Result<State> {
++    let text = fs::read_to_string(path(tf_dir))
++        .with_context(|| format!("can't read {}", path(tf_dir).display()))?;
++    // Check the patched form first so a file that somehow has both is treated
++    // as already patched.
++    if text.contains(PATCHED) {
++        Ok(State::Patched)
++    } else if text.contains(STOCK) {
++        Ok(State::Stock)
++    } else {
++        Ok(State::Unknown)
++    }
++}
++
++/// Ensure `gameinfo.txt` is patched for casual. Creates a backup the first
++/// time. Returns `true` if the file was changed.
++pub fn ensure_patched(tf_dir: &Path) -> Result<bool> {
++    match state(tf_dir)? {
++        State::Patched => {
++            log::debug!("gameinfo.txt already patched for casual");
++            Ok(false)
++        }
++        State::Unknown => bail!(
++            "gameinfo.txt has been changed by something else. \
++             Restore it (or verify TF2's files in Steam) before applying."
++        ),
++        State::Stock => {
++            let p = path(tf_dir);
++            let backup = backup_path()?;
++            if let Some(parent) = backup.parent() {
++                fs::create_dir_all(parent)
++                    .with_context(|| format!("can't create {}", parent.display()))?;
++            }
++            if !backup.exists() {
++                fs::copy(&p, &backup)
++                    .with_context(|| format!("can't backup {}", p.display()))?;
++                log::info!("backed up gameinfo.txt to {}", backup.display());
++            }
++
++            let original = fs::read_to_string(&p)
++                .with_context(|| format!("can't read {}", p.display()))?;
++            let patched = original.replacen(STOCK, PATCHED, 1);
++            ensure!(
++                patched != original,
++                "couldn't find the 'type multiplayer_only' line in gameinfo.txt"
++            );
++
++            // Write to a temp file next to the target, then rename.
++            let tmp = p.with_extension("txt.tmp");
++            fs::write(&tmp, &patched)
++                .with_context(|| format!("can't write {}", tmp.display()))?;
++            fs::rename(&tmp, &p).with_context(|| {
++                format!(
++                    "can't replace {} (is TF2 running, or is the file read-only?)",
++                    p.display()
++                )
++            })?;
++
++            log::info!("patched gameinfo.txt for casual (type singleplayer_only)");
++            Ok(true)
++        }
++    }
++}
++
++/// Restore the original `gameinfo.txt` from Fastload's backup.
++/// Returns `true` if a restore happened.
++pub fn restore(tf_dir: &Path) -> Result<bool> {
++    let backup = backup_path()?;
++    if !backup.exists() {
++        log::debug!("no gameinfo.txt backup to restore");
++        return Ok(false);
++    }
++    let p = path(tf_dir);
++    fs::copy(&backup, &p).with_context(|| {
++        format!(
++            "can't restore {} (is TF2 running, or is the file read-only?)",
++            p.display()
++        )
++    })?;
++    log::info!("restored gameinfo.txt from backup");
++    Ok(true)
++}
++
++/// Whether Fastload currently has a backup of the original file.
++pub fn has_backup() -> bool {
++    backup_path().is_ok_and(|p| p.exists())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++
++    fn stock_gameinfo() -> String {
++        r#""GameInfo"
++{
++	game	"Team Fortress 2"
++	type multiplayer_only
++	nomodels 1
++}
++"#
++        .to_owned()
++    }
++
++    fn setup() -> (tempfile::TempDir, PathBuf) {
++        let root = tempfile::tempdir().unwrap();
++        let tf = root.path().join("tf");
++        fs::create_dir_all(&tf).unwrap();
++        fs::write(tf.join(FILE_NAME), stock_gameinfo()).unwrap();
++        // Point the backup at a throwaway folder for the test.
++        // SAFETY: only used inside this test process.
++        unsafe {
++            std::env::set_var("FASTLOAD_SETTINGS", root.path().join("settings"));
++        }
++        (root, tf)
++    }
++
++    #[test]
++    fn detects_stock_and_patched() {
++        let (_root, tf) = setup();
++        assert_eq!(state(&tf).unwrap(), State::Stock);
++        ensure_patched(&tf).unwrap();
++        assert_eq!(state(&tf).unwrap(), State::Patched);
++    }
++
++    #[test]
++    fn patch_is_idempotent() {
++        let (_root, tf) = setup();
++        assert!(ensure_patched(&tf).unwrap());
++        assert!(!ensure_patched(&tf).unwrap());
++    }
++
++    #[test]
++    fn restore_puts_stock_back() {
++        let (_root, tf) = setup();
++        ensure_patched(&tf).unwrap();
++        assert_eq!(state(&tf).unwrap(), State::Patched);
++        assert!(restore(&tf).unwrap());
++        assert_eq!(state(&tf).unwrap(), State::Stock);
++    }
++
++    #[test]
++    fn unknown_state_is_refused() {
++        let (_root, tf) = setup();
++        fs::write(path(&tf), "type something_else\n").unwrap();
++        let err = ensure_patched(&tf).unwrap_err();
++        assert!(err.to_string().contains("changed by something else"));
++    }
++}
+diff --git a/src/mods/mod.rs b/src/mods/mod.rs
+index 330f828..99fdc53 100644
+--- a/src/mods/mod.rs
++++ b/src/mods/mod.rs
+@@ -14,6 +14,7 @@
+ //! turned-on mods contain the same file, the one higher in the list wins.
+ 
+ mod build;
++mod gameinfo;
+ mod import;
+ mod particles;
+ mod preload;
+@@ -28,6 +29,7 @@ mod tests;
+ pub use build::{
+     BuildPlan, BuildReport, Conflicts, ModConflicts, OUTPUT_NAME, casual_preloader_installed,
+ };
++pub use gameinfo::{self, State as GameinfoState};
+ pub use import::{PreparedMod, prepare_import};
+ pub use originals::{BackupSet, list_backups, move_originals, restore};
+ pub use scan::{Unmanaged, is_left_alone, scan_custom};
+diff --git a/src/mods/tests.rs b/src/mods/tests.rs
+index 872513b..35bcebc 100644
+--- a/src/mods/tests.rs
++++ b/src/mods/tests.rs
+@@ -51,6 +51,17 @@ fn make_zip(path: &Path, entries: &[(&str, &str)]) {
+ fn fake_tf_dir(root: &Path) -> PathBuf {
+     let tf = root.join("Team Fortress 2").join("tf");
+     fs::create_dir_all(tf.join("custom")).unwrap();
++    // Stock gameinfo so Apply can patch it for casual (same line as real TF2).
++    fs::write(
++        tf.join("gameinfo.txt"),
++        "\"GameInfo\"\n{\n\ttype multiplayer_only\n}\n",
++    )
++    .unwrap();
++    // Keep the gameinfo backup out of the way of other tests.
++    // SAFETY: only used inside this test process.
++    unsafe {
++        std::env::set_var("FASTLOAD_SETTINGS", root.join("fastload-settings"));
++    }
+     tf
+ }
+ 
+@@ -337,7 +348,8 @@ fn builds_turned_on_mods_into_one_vpk() {
+             overridden: 1,
+             bytes: 14,
+             missing_materials: vec![],
+-            removed: false
++            removed: false,
++            gameinfo_patched: true,
+         }
+     );
+     assert!(!library.needs_build());
+diff --git a/src/pcf/tests.rs b/src/pcf/tests.rs
+index 1e0c70f..7d48906 100644
+--- a/src/pcf/tests.rs
++++ b/src/pcf/tests.rs
+@@ -176,6 +176,16 @@ fn apply_registers_particles_without_map_setup_and_upgrades_old_installs() {
+     let temp = tempfile::tempdir().unwrap();
+     let tf = temp.path().join("tf");
+     fs::create_dir(&tf).unwrap();
++    // Stock gameinfo so Apply can patch it for casual.
++    fs::write(
++        tf.join("gameinfo.txt"),
++        "\"GameInfo\"\n{\n\ttype multiplayer_only\n}\n",
++    )
++    .unwrap();
++    // SAFETY: only used inside this test process.
++    unsafe {
++        std::env::set_var("FASTLOAD_SETTINGS", temp.path().join("settings"));
++    }
+     let mut stock = VpkWriter::new();
+     stock.add_bytes(MANIFEST, STOCK_MANIFEST).unwrap();
+     stock

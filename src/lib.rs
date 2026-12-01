@@ -3,6 +3,7 @@
 
 pub mod check;
 pub mod logo;
+pub mod mdl;
 pub mod mods;
 mod pcf;
 pub mod tf2;

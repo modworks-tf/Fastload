@@ -4,7 +4,7 @@
 //! Each mod is checked against its own files, the user's other mods, and
 //! TF2's own files (read from the game's VPKs). Checks never change a mod.
 
-mod mdl;
+pub(crate) mod mdl;
 mod vmt;
 
 pub(crate) use mdl::is_animation_only;

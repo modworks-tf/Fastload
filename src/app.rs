@@ -622,13 +622,18 @@ impl FastloadApp {
             Status::ok("No custom files to apply. Fastload's VPK was removed from TF2.")
         } else {
             self.material_warnings = report.missing_materials;
-            Status::ok(format!(
-                "Applied {} {} ({} files, {}). Launch TF2 normally to load your mods.",
+            let mut msg = format!(
+                "Applied {} {} ({} files, {}).",
                 report.mods,
                 if report.mods == 1 { "mod" } else { "mods" },
                 report.files,
                 format_bytes(report.bytes),
-            ))
+            );
+            if report.gameinfo_patched {
+                msg.push_str(" gameinfo.txt patched for casual.");
+            }
+            msg.push_str(" Launch TF2, load an offline map once, then join casual.");
+            Status::ok(msg)
         };
         match moved {
             Ok(moved) if !moved.is_empty() => {
@@ -1323,6 +1328,46 @@ impl FastloadApp {
                         self.open_restore();
                     }
                 });
+            });
+
+            style::section(ui, "Casual (gameinfo.txt)");
+            style::card(false, true).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "Apply patches tf/gameinfo.txt so custom assets can stay loaded on \
+                         Valve casual servers. A backup is kept so you can undo it.",
+                    )
+                    .color(style::TEXT_WEAK),
+                );
+                ui.add_space(4.0);
+                let ready = self.install.is_some() && self.job.is_none();
+                let status_text = match self.install.as_ref() {
+                    Some(install) => match mods::gameinfo::state(&install.tf_dir) {
+                        Ok(mods::GameinfoState::Patched) => "Patched for casual",
+                        Ok(mods::GameinfoState::Stock) => "Stock (not patched yet)",
+                        Ok(mods::GameinfoState::Unknown) => "Changed by something else",
+                        Err(_) => "Can't read gameinfo.txt",
+                    },
+                    None => "No TF2 folder",
+                };
+                ui.label(RichText::new(status_text).color(style::TEXT_WEAK).small());
+                ui.add_space(2.0);
+                if ui
+                    .add_enabled(
+                        ready && mods::gameinfo::has_backup(),
+                        egui::Button::new("Restore gameinfo.txt"),
+                    )
+                    .on_hover_text("Put the original gameinfo.txt back")
+                    .clicked()
+                    && let Some(install) = &self.install
+                {
+                    self.status = match mods::gameinfo::restore(&install.tf_dir) {
+                        Ok(true) => Status::ok("Restored the original gameinfo.txt."),
+                        Ok(false) => Status::ok("No gameinfo.txt backup to restore."),
+                        Err(e) => Status::error(format!("Couldn't restore gameinfo.txt: {e:#}")),
+                    };
+                }
             });
 
             if let Ok(library) = &self.library {

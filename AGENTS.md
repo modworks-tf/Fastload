@@ -50,6 +50,7 @@ binary (`src/main.rs` and `src/app/`: the egui window).
 | `src/mods/originals.rs` | Moves imported originals out of `tf/custom` into a backup on Apply, and restores them. |
 | `src/check/` | The compatibility checker: missing textures and materials, broken models, wrong paths. `vmt.rs` and `mdl.rs` are minimal parsers. |
 | `src/pcf/` | Reads, merges and writes binary DMX v2 particle files (`.pcf`). |
+| `src/mdl/` | Writes version 48 `.mdl` files that only include other models (`$includemodel`), matching studiomdl's output. `testdata/` holds studiomdl's own output to compare against. |
 | `src/vpk/` | Reads (v1 and v2, split or single) and writes (v2, matching Valve's `vpk.exe`) VPK archives. |
 | `src/logo.rs` | The logo as shapes, rasterized for the window icon and setup screen. |
 | `examples/vpk.rs` | A developer CLI for inspecting and building VPKs. |

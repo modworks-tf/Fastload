@@ -51,6 +51,7 @@ fn make_zip(path: &Path, entries: &[(&str, &str)]) {
 fn fake_tf_dir(root: &Path) -> PathBuf {
     let tf = root.join("Team Fortress 2").join("tf");
     fs::create_dir_all(tf.join("custom")).unwrap();
+    gameinfo::write_test_gameinfo(&tf);
     tf
 }
 
@@ -337,7 +338,8 @@ fn builds_turned_on_mods_into_one_vpk() {
             overridden: 1,
             bytes: 14,
             missing_materials: vec![],
-            removed: false
+            removed: false,
+            gameinfo_patched: true,
         }
     );
     assert!(!library.needs_build());

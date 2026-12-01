@@ -14,6 +14,7 @@
 //! turned-on mods contain the same file, the one higher in the list wins.
 
 mod build;
+pub mod gameinfo;
 mod import;
 mod particles;
 mod preload;
@@ -28,6 +29,7 @@ mod tests;
 pub use build::{
     BuildPlan, BuildReport, Conflicts, ModConflicts, OUTPUT_NAME, casual_preloader_installed,
 };
+pub use gameinfo::State as GameinfoState;
 pub use import::{PreparedMod, prepare_import};
 pub use originals::{BackupSet, list_backups, move_originals, restore};
 pub use scan::{Unmanaged, is_left_alone, scan_custom};
