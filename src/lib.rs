@@ -6,4 +6,5 @@ pub mod logo;
 pub mod mods;
 mod pcf;
 pub mod tf2;
+pub mod update;
 pub mod vpk;

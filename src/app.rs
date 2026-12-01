@@ -4,6 +4,7 @@ mod logs;
 mod particle_picker;
 mod setup;
 mod style;
+mod updates;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ const ACCENT: Color32 = Color32::from_rgb(0x02, 0xA9, 0xFF);
 
 /// What Fastload remembers between runs. eframe stores this in the user's
 /// app-data folder, so nothing is written next to the exe.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
     /// A `tf/` folder the user picked by hand. Used before auto-detection.
@@ -34,6 +35,22 @@ struct Settings {
     setup_done: bool,
     /// Shows the Logs tab and writes fastload.log.
     developer_mode: bool,
+    /// Whether to look for a new release when Fastload starts.
+    check_updates: bool,
+    /// A release the user chose not to be reminded about.
+    skipped_version: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            manual_tf_dir: None,
+            setup_done: false,
+            developer_mode: false,
+            check_updates: true,
+            skipped_version: None,
+        }
+    }
 }
 
 /// Narrows the mod list to mods that need attention.
@@ -137,6 +154,7 @@ pub struct FastloadApp {
     particle_mode: particle_picker::ParticleMode,
     particle_search: String,
     log_view: logs::LogView,
+    updates: updates::Updates,
     filter: Option<Filter>,
     logo: egui::TextureHandle,
     /// The first-run setup, while it's showing.
@@ -189,6 +207,7 @@ impl FastloadApp {
             particle_mode: Default::default(),
             particle_search: String::new(),
             log_view: Default::default(),
+            updates: Default::default(),
             filter: None,
             logo,
             setup,
@@ -229,6 +248,9 @@ impl FastloadApp {
             None => log::warn!("TF2 not found"),
         }
         app.refresh_conflicts();
+        if app.settings.check_updates {
+            app.check_for_updates(&cc.egui_ctx, false);
+        }
         app
     }
 
@@ -1323,6 +1345,8 @@ impl FastloadApp {
                 });
             }
 
+            self.updates_settings(ui);
+
             style::section(ui, "Setup");
             style::card(false, true).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1463,6 +1487,7 @@ impl eframe::App for FastloadApp {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
         self.poll_particles();
+        self.poll_updates();
         self.update_checks(&ctx);
         // See every couple of seconds whether TF2 is running.
         const TF2_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1476,6 +1501,7 @@ impl eframe::App for FastloadApp {
         }
         ctx.request_repaint_after(TF2_CHECK_EVERY);
 
+        self.update_dialog(&ctx);
         if self.setup.is_some() {
             self.setup_screen(ui);
             return;
