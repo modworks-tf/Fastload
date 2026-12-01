@@ -396,6 +396,7 @@ fn recognises_huds() {
     write(&hud, "resource/ui/hudplayerhealth.res", "res");
     write(&hud, "scripts/hudlayout.res", "res");
     write(&hud, "materials/vgui/replay/thumbnails/x.vmt", "vmt");
+    write(&hud, "materials/skybox/sky_hud_bg.vtf", "vtf");
     write(&hud, "info.vdf", "not kept");
     let layout_only = dir.path().join("Layout Tweak");
     write(&layout_only, "scripts/hudlayout.res", "res");
@@ -403,7 +404,108 @@ fn recognises_huds() {
     write(&not_hud, "scripts/items/items_game.txt", "x");
 
     let kinds = |path: &Path| prepare_import(library.root(), path).unwrap().remove(0).kinds;
-    assert_eq!(kinds(&hud), [Kind::Hud, Kind::Textures]);
+    // The HUD's own menu images count as part of the HUD; the sky doesn't.
+    assert_eq!(kinds(&hud), [Kind::Hud, Kind::Skybox]);
     assert_eq!(kinds(&layout_only), [Kind::Hud]);
     assert_eq!(kinds(&not_hud), [Kind::Scripts]);
+}
+
+#[test]
+fn labels_mods_by_what_they_change() {
+    let (dir, library) = new_library();
+    let label = |name: &str, files: &[&str]| {
+        let src = dir.path().join(name);
+        for file in files {
+            write(&src, file, "x");
+        }
+        prepare_import(library.root(), &src).unwrap().remove(0).kinds
+    };
+
+    assert_eq!(label("Voice", &["sound/vo/scout_yes01.mp3"]), [Kind::VoiceLines]);
+    assert_eq!(label("Hits", &["sound/ui/hitsound.wav", "sound/ui/killsound.wav"]), [Kind::Hitsounds]);
+    assert_eq!(label("Guns", &["sound/weapons/shotgun_shoot.wav"]), [Kind::Sounds]);
+    assert_eq!(label("Sky", &["materials/skybox/sky_day01_01bk.vtf"]), [Kind::Skybox]);
+    assert_eq!(label("Cross", &["materials/vgui/crosshairs/dot.vtf"]), [Kind::Crosshairs]);
+    assert_eq!(
+        label("Hat", &[
+            "models/player/items/scout/hat.mdl",
+            "materials/models/workshop/player/items/scout/hat/hat.vtf",
+        ]),
+        [Kind::Cosmetics]
+    );
+    assert_eq!(
+        label("Bat", &["models/weapons/c_models/c_bat.mdl", "materials/models/weapons/c_bat.vtf"]),
+        [Kind::Weapons]
+    );
+    assert_eq!(
+        label("Skins", &["materials/models/player/scout/scout_red.vtf"]),
+        [Kind::Players]
+    );
+    assert_eq!(
+        label("Anims", &[
+            "models/weapons/c_models/c_scout_animations.mdl",
+            "models/player/scout.ani",
+        ]),
+        [Kind::Animations]
+    );
+    assert_eq!(
+        label("Props", &["models/props_farm/barrel.mdl", "materials/effects/glow.vmt"]),
+        [Kind::Models, Kind::Textures]
+    );
+    assert_eq!(label("Maps", &["maps/cp_custom.bsp"]), [Kind::Other]);
+}
+
+#[test]
+fn scan_finds_mods_in_custom_that_arent_in_the_library() {
+    let (dir, mut library) = new_library();
+    let tf = fake_tf_dir(dir.path());
+    let custom = tf.join("custom");
+
+    // Things the scan should list.
+    let mut config = VpkWriter::new();
+    config.add_bytes("cfg/addons/flat-mouse.cfg", "m_rawinput 1").unwrap();
+    config.write_single(custom.join("mastercomfig-flat-mouse.vpk")).unwrap();
+    let mut split = VpkWriter::new();
+    split.add_bytes("materials/x.vtf", "vtf").unwrap();
+    split.write_split(custom.join("big pack_dir.vpk"), 1).unwrap();
+    write(&custom, "my hud/resource/ui/hudplayerhealth.res", "res");
+    write(&custom, "Wrapped/Inner/models/x.mdl", "mdl");
+
+    // Things it should skip: tool output, caches, readmes, empty folders,
+    // VPKs without TF2 content, and mods already in the library.
+    write(&custom, "_fastload_dir.vpk", "ours");
+    write(&custom, "_casual_preloader.vpk", "theirs");
+    write(&custom, "mastercomfig-flat-mouse.vpk.sound.cache", "cache");
+    write(&custom, "readme.txt", "hi");
+    write(&custom, "notes/todo.txt", "hi");
+    // TF2's own workshop folder: only a readme and a generated cache.
+    write(&custom, "workshop/readme.txt", "hi");
+    write(&custom, "workshop/sound/sound.cache", "cache");
+    let mut junk = VpkWriter::new();
+    junk.add_bytes("readme.txt", "x").unwrap();
+    junk.write_single(custom.join("junk.vpk")).unwrap();
+    write(&custom, "Already Added/sound/x.wav", "wav");
+    import(&mut library, &custom.join("Already Added"));
+
+    let found = scan_custom(&tf, &library).unwrap();
+    let names: Vec<_> = found.iter().map(|f| (f.name.as_str(), f.is_vpk)).collect();
+    assert_eq!(
+        names,
+        [("Wrapped", false), ("big pack", true), ("mastercomfig-flat-mouse", true), ("my hud", false)]
+    );
+    assert_eq!(found[1].path, custom.join("big pack_dir.vpk"));
+
+    // Each found item can be added as is.
+    for item in &found {
+        import(&mut library, &item.path);
+    }
+    assert!(scan_custom(&tf, &library).unwrap().is_empty());
+}
+
+#[test]
+fn scan_handles_a_missing_custom_folder() {
+    let (dir, library) = new_library();
+    let tf = dir.path().join("tf");
+    fs::create_dir_all(&tf).unwrap();
+    assert!(scan_custom(&tf, &library).unwrap().is_empty());
 }

@@ -90,7 +90,7 @@ fn prepare_dir(staging: &Path, dir: &Path, name: &str, source: &str) -> Result<V
         .collect()
 }
 
-fn find_content_roots(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+pub(super) fn find_content_roots(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
     if has_root_folder(dir)? {
         out.push(dir.to_path_buf());
         return Ok(());
@@ -110,12 +110,12 @@ fn has_root_folder(dir: &Path) -> Result<bool> {
         .any(|p| p.is_dir() && is_root_folder(&file_name(p))))
 }
 
-fn is_root_folder(name: &str) -> bool {
+pub(super) fn is_root_folder(name: &str) -> bool {
     ROOT_FOLDERS.contains(&name.to_ascii_lowercase().as_str())
 }
 
 /// VPKs to import: single-file ones and `_dir.vpk`s, not numbered archives.
-fn find_vpks(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+pub(super) fn find_vpks(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in sorted_entries(dir)? {
         if entry.is_dir() {
             if depth > 0 {
@@ -129,7 +129,7 @@ fn find_vpks(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 /// For `name_000.vpk`, returns `name`.
-fn archive_base(path: &Path) -> Option<String> {
+pub(super) fn archive_base(path: &Path) -> Option<String> {
     let stem = stem(path);
     let (base, number) = stem.rsplit_once('_')?;
     (number.len() == 3 && number.bytes().all(|b| b.is_ascii_digit())).then(|| base.to_owned())
@@ -257,28 +257,105 @@ fn extract_zip(zip_path: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Works out what a staged mod changes from its folders.
-fn detect_kinds(dir: &Path) -> Result<Vec<Kind>> {
+/// Works out what a mod changes from its file paths (and, for models,
+/// whether they're animation-only). Folder names follow TF2's layout, so
+/// this is a good guess but not a guarantee.
+pub(super) fn detect_kinds(dir: &Path) -> Result<Vec<Kind>> {
+    let files = super::walk_files(dir)?;
+    let is_hud = files
+        .iter()
+        .any(|(p, _)| p.starts_with("resource/ui/") || p == "scripts/hudlayout.res");
     let mut kinds = BTreeSet::new();
-    let has = |rel: &str| dir.join(rel).exists();
-    let is_hud = has("resource/ui") || has("scripts/hudlayout.res");
     if is_hud {
         kinds.insert(Kind::Hud);
     }
-    for entry in sorted_entries(dir)? {
-        let kind = match file_name(&entry).as_str() {
-            "particles" => Kind::Particles,
-            "models" => Kind::Models,
-            "materials" => Kind::Textures,
-            "sound" => Kind::Sounds,
-            "scripts" | "resource" if is_hud => continue,
-            "scripts" => Kind::Scripts,
-            "cfg" => Kind::Config,
-            _ => Kind::Other,
-        };
-        kinds.insert(kind);
+    for (path, disk) in &files {
+        if let Some(kind) = kind_of(path, disk, is_hud) {
+            kinds.insert(kind);
+        }
     }
     Ok(kinds.into_iter().collect())
+}
+
+fn kind_of(path: &str, disk: &Path, is_hud: bool) -> Option<Kind> {
+    // A HUD's own resource files, scripts and menu images are part of the HUD.
+    if is_hud
+        && [
+            "resource/",
+            "scripts/hud",
+            "materials/vgui/",
+            "materials/console/",
+        ]
+        .iter()
+        .any(|p| path.starts_with(p))
+    {
+        return None;
+    }
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    let (top, rest) = path.split_once('/').unwrap_or((path, ""));
+    Some(match top {
+        "particles" => Kind::Particles,
+        "models" => {
+            let file = rest.rsplit('/').next().unwrap_or(rest);
+            let animation = ext == "ani"
+                || (ext == "mdl" && (file.contains("animations") || is_animation_model(disk)));
+            if animation {
+                Kind::Animations
+            } else {
+                model_area(rest).unwrap_or(Kind::Models)
+            }
+        }
+        "materials" => {
+            if rest.starts_with("skybox/") {
+                Kind::Skybox
+            } else if rest.starts_with("vgui/crosshairs/") {
+                Kind::Crosshairs
+            } else {
+                rest.strip_prefix("models/")
+                    .and_then(model_area)
+                    .unwrap_or(Kind::Textures)
+            }
+        }
+        "sound" => {
+            if rest.starts_with("vo/") {
+                Kind::VoiceLines
+            } else if rest.starts_with("ui/hitsound") || rest.starts_with("ui/killsound") {
+                Kind::Hitsounds
+            } else {
+                Kind::Sounds
+            }
+        }
+        "scripts" => Kind::Scripts,
+        "cfg" => Kind::Config,
+        _ => Kind::Other,
+    })
+}
+
+/// Which part of the game a path under `models/` (or `materials/models/`)
+/// belongs to, if it's one with its own label.
+fn model_area(path: &str) -> Option<Kind> {
+    let path = path
+        .strip_prefix("workshop_partner/")
+        .or_else(|| path.strip_prefix("workshop/"))
+        .unwrap_or(path);
+    if path.starts_with("player/items/") {
+        Some(Kind::Cosmetics)
+    } else if path.starts_with("weapons/") {
+        Some(Kind::Weapons)
+    } else if path.starts_with("player/") {
+        Some(Kind::Players)
+    } else {
+        None
+    }
+}
+
+/// Whether a `.mdl` holds only animations (no meshes to draw).
+fn is_animation_model(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = Vec::with_capacity(256);
+    File::open(path)
+        .and_then(|f| f.take(256).read_to_end(&mut header))
+        .is_ok_and(|_| crate::check::is_animation_only(&header))
 }
 
 fn new_stage_dir(staging: &Path) -> Result<PathBuf> {

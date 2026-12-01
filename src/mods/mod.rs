@@ -17,6 +17,7 @@ mod build;
 mod import;
 mod particles;
 mod preload;
+mod scan;
 use particles::Layer;
 pub use particles::{EffectChoices, EffectOption, ParticlePreview, Selections};
 
@@ -27,6 +28,7 @@ pub use build::{
     BuildPlan, BuildReport, Conflicts, ModConflicts, OUTPUT_NAME, casual_preloader_installed,
 };
 pub use import::{PreparedMod, prepare_import};
+pub use scan::{Unmanaged, scan_custom};
 
 use std::fmt;
 use std::fs;
@@ -61,12 +63,44 @@ const LIBRARY_VERSION: u32 = 3;
 pub enum Kind {
     Hud,
     Particles,
+    Animations,
+    Players,
+    Weapons,
+    Cosmetics,
     Models,
+    Skybox,
+    Crosshairs,
     Textures,
     Sounds,
+    VoiceLines,
+    Hitsounds,
     Scripts,
     Config,
     Other,
+}
+
+impl Kind {
+    /// What the label means, for tooltips.
+    pub fn description(self) -> &'static str {
+        match self {
+            Kind::Hud => "Replaces TF2's menus or in-game interface",
+            Kind::Particles => "Changes particle effects (particles/)",
+            Kind::Animations => "Changes animations (animation-only models or .ani files)",
+            Kind::Players => "Changes player models or skins (models/player)",
+            Kind::Weapons => "Changes weapon models or skins (models/weapons)",
+            Kind::Cosmetics => "Changes cosmetics (models/player/items, workshop items)",
+            Kind::Models => "Changes other models, like props",
+            Kind::Skybox => "Changes the sky (materials/skybox)",
+            Kind::Crosshairs => "Adds or changes crosshairs (materials/vgui/crosshairs)",
+            Kind::Textures => "Changes other textures or materials",
+            Kind::Sounds => "Changes sounds",
+            Kind::VoiceLines => "Changes voice lines (sound/vo)",
+            Kind::Hitsounds => "Changes the hitsound or killsound (sound/ui)",
+            Kind::Scripts => "Changes game scripts",
+            Kind::Config => "Adds config files (cfg/)",
+            Kind::Other => "Changes other files, like maps or menu backgrounds",
+        }
+    }
 }
 
 impl fmt::Display for Kind {
@@ -74,9 +108,17 @@ impl fmt::Display for Kind {
         f.write_str(match self {
             Kind::Hud => "HUD",
             Kind::Particles => "Particles",
+            Kind::Animations => "Animations",
+            Kind::Players => "Player models",
+            Kind::Weapons => "Weapons",
+            Kind::Cosmetics => "Cosmetics",
             Kind::Models => "Models",
+            Kind::Skybox => "Skybox",
+            Kind::Crosshairs => "Crosshairs",
             Kind::Textures => "Textures",
             Kind::Sounds => "Sounds",
+            Kind::VoiceLines => "Voice lines",
+            Kind::Hitsounds => "Hitsounds",
             Kind::Scripts => "Scripts",
             Kind::Config => "Config",
             Kind::Other => "Other",
@@ -170,7 +212,18 @@ impl Library {
         library
             .mods
             .retain(|m| library.root.join("mods").join(&m.id).is_dir());
-        if library.mods.len() != before {
+        // Labels get better over time, so work them out again from the files.
+        let mods_dir = library.root.join("mods");
+        let mut relabeled = false;
+        for m in &mut library.mods {
+            if let Ok(kinds) = import::detect_kinds(&mods_dir.join(&m.id))
+                && kinds != m.kinds
+            {
+                m.kinds = kinds;
+                relabeled = true;
+            }
+        }
+        if library.mods.len() != before || relabeled {
             library.save()?;
         }
         Ok(library)

@@ -109,6 +109,18 @@ fn resolve_dots(path: &str) -> String {
     parts.join("/")
 }
 
+/// Whether a model header (its first 240 bytes are enough) describes a model
+/// with no meshes, like TF2's animation files. False for anything that isn't
+/// a valid model header.
+pub fn is_animation_only(header: &[u8]) -> bool {
+    if header.len() < HEADER_LEN || &header[..4] != ID {
+        return false;
+    }
+    let bodyparts = read_i32(header, NUM_BODYPARTS).unwrap_or(0);
+    let textures = read_i32(header, NUM_TEXTURES).unwrap_or(0);
+    bodyparts == 0 || textures == 0
+}
+
 fn normalize(s: &str) -> String {
     let s = s.replace('\\', "/").to_ascii_lowercase();
     s.trim_start_matches('/').to_owned()

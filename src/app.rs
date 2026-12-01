@@ -81,6 +81,9 @@ pub struct FastloadApp {
     /// Imported HUDs waiting for the user to confirm the warning.
     pending_huds: Vec<PreparedMod>,
     checks: Checks,
+    /// Results of a tf/custom scan waiting for the user, with each item's
+    /// "add" checkbox.
+    scan_results: Option<Vec<(mods::Unmanaged, bool)>>,
 }
 
 /// The compatibility checker's state. Checks run on a background thread
@@ -124,6 +127,7 @@ impl FastloadApp {
             confirm_remove: None,
             pending_huds: Vec::new(),
             checks: Checks::default(),
+            scan_results: None,
             casual_preloader: false,
         };
         app.find_install();
@@ -508,6 +512,80 @@ impl FastloadApp {
         self.checks.running = Some(rx);
     }
 
+    // ---- Scanning tf/custom ----------------------------------------------
+
+    fn scan_custom(&mut self) {
+        let (Ok(library), Some(install)) = (&self.library, &self.install) else {
+            return;
+        };
+        match mods::scan_custom(&install.tf_dir, library) {
+            Ok(found) if found.is_empty() => {
+                self.status = Status::ok("No new mods in tf/custom: everything there is already in Fastload.");
+            }
+            Ok(found) => self.scan_results = Some(found.into_iter().map(|f| (f, true)).collect()),
+            Err(e) => self.status = Status::error(format!("Couldn't scan tf/custom: {e:#}")),
+        }
+    }
+
+    fn scan_dialog(&mut self, ctx: &egui::Context) {
+        let Some(results) = &mut self.scan_results else {
+            return;
+        };
+        let mut add = false;
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("scan-results")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading(match results.len() {
+                1 => "1 mod in tf/custom isn't in Fastload".to_owned(),
+                n => format!("{n} mods in tf/custom aren't in Fastload"),
+            });
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (item, selected) in results.iter_mut() {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(selected, RichText::new(&item.name).strong());
+                        ui.label(RichText::new(if item.is_vpk { "VPK" } else { "folder" }).weak().small());
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Adding copies each mod into Fastload. The original stays in tf/custom and \
+                     keeps loading too, so remove it from there once you've switched, or both \
+                     copies load.",
+                )
+                .weak()
+                .small(),
+            );
+            ui.add_space(8.0);
+            let count = results.iter().filter(|(_, s)| *s).count();
+            ui.horizontal(|ui| {
+                let label = RichText::new(format!("Add {count} selected")).strong();
+                if ui.add_enabled(count > 0, egui::Button::new(label)).clicked() {
+                    add = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+        if add {
+            let paths: Vec<PathBuf> = results
+                .iter()
+                .filter(|(_, selected)| *selected)
+                .map(|(item, _)| item.path.clone())
+                .collect();
+            self.scan_results = None;
+            self.import(ctx, paths);
+        } else if close {
+            self.scan_results = None;
+        }
+    }
+
     // ---- UI ----------------------------------------------------------------
 
     fn tf2_bar(&mut self, ui: &mut egui::Ui) {
@@ -583,6 +661,17 @@ impl FastloadApp {
                 self.import(ui.ctx(), files);
             }
             ui.label(RichText::new("or drop them on this window").weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_scan = !busy && self.install.is_some();
+                if ui
+                    .add_enabled(can_scan, egui::Button::new("Scan tf/custom"))
+                    .on_hover_text("Find mods in TF2's custom folder that aren't in Fastload yet")
+                    .on_disabled_hover_text("Find TF2 first")
+                    .clicked()
+                {
+                    self.scan_custom();
+                }
+            });
         });
         if let Some(error) = &self.checks.error {
             ui.label(RichText::new(error).color(ERR_COLOR).small());
@@ -644,22 +733,22 @@ impl FastloadApp {
                             ui.vertical(|ui| {
                                 let name = RichText::new(&m.name).strong();
                                 ui.label(if m.enabled { name } else { name.weak() });
-                                let kinds = m
-                                    .kinds
-                                    .iter()
-                                    .map(|k| k.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{kinds} · {} {} · {}",
-                                        m.files,
-                                        if m.files == 1 { "file" } else { "files" },
-                                        format_bytes(m.bytes)
-                                    ))
-                                    .weak()
-                                    .small(),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for kind in &m.kinds {
+                                        kind_tag(ui, *kind);
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {} · {}",
+                                            m.files,
+                                            if m.files == 1 { "file" } else { "files" },
+                                            format_bytes(m.bytes)
+                                        ))
+                                        .weak()
+                                        .small(),
+                                    );
+                                });
                                 if let Some(c) = self.conflicts.get(&m.id) {
                                     for (other, n) in &c.overridden_by {
                                         ui.label(
@@ -860,13 +949,9 @@ impl eframe::App for FastloadApp {
         self.update_checks(&ctx);
         self.handle_dropped_files(&ctx);
 
+        // The name and version are in the window's title bar.
         egui::Panel::top("header").show(ui, |ui| {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Fastload").size(22.0).strong());
-                ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).weak());
-            });
-            ui.add_space(4.0);
             ui.add_enabled_ui(self.job.is_none(), |ui| self.tf2_bar(ui));
             ui.add_space(6.0);
         });
@@ -898,6 +983,7 @@ impl eframe::App for FastloadApp {
 
         self.particle_picker(&ctx);
         self.hud_warning(&ctx);
+        self.scan_dialog(&ctx);
         self.paint_drop_hint(&ctx);
     }
 
@@ -991,6 +1077,31 @@ fn issues_view(ui: &mut egui::Ui, id: &str, report: Option<&check::Report>, chec
             ui.add_space(6.0);
         }
     });
+}
+
+/// A small coloured tag naming what a mod changes.
+fn kind_tag(ui: &mut egui::Ui, kind: Kind) {
+    let color = match kind {
+        Kind::Hud => Color32::from_rgb(0x2E, 0xC4, 0xD6),
+        Kind::Particles => Color32::from_rgb(0xF0, 0x8A, 0x3C),
+        Kind::Animations => Color32::from_rgb(0x9B, 0x7B, 0xE0),
+        Kind::Players | Kind::Weapons | Kind::Cosmetics | Kind::Models => {
+            Color32::from_rgb(0x4F, 0x9D, 0xF2)
+        }
+        Kind::Skybox | Kind::Crosshairs | Kind::Textures => Color32::from_rgb(0x5C, 0xC2, 0x7A),
+        Kind::Sounds | Kind::VoiceLines | Kind::Hitsounds => Color32::from_rgb(0xE5, 0x6B, 0xA0),
+        Kind::Scripts | Kind::Config | Kind::Other => Color32::from_gray(150),
+    };
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.6)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(kind.to_string()).color(color).small());
+        })
+        .response
+        .on_hover_text(kind.description());
 }
 
 fn display_name(path: &Path) -> String {

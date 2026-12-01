@@ -7,6 +7,8 @@
 mod mdl;
 mod vmt;
 
+pub(crate) use mdl::is_animation_only;
+
 #[cfg(test)]
 mod tests;
 
