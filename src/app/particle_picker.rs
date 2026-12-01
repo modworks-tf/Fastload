@@ -56,8 +56,34 @@ impl FastloadApp {
         });
     }
 
-    pub(super) fn particle_picker(&mut self, ctx: &egui::Context) {
+    /// The Particles tab: choose which particle effects each mod supplies.
+    pub(super) fn particles_page(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Particle effects");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ready = self.job.is_none() && self.install.is_some();
+                if ui.add_enabled(ready, egui::Button::new("Refresh")).clicked() {
+                    self.inspect_particles(ui.ctx());
+                }
+            });
+        });
+        ui.label(
+            RichText::new("Selected edits use load order. Unchanged effects come from TF2.")
+                .color(super::style::TEXT_WEAK),
+        );
+        ui.add_space(6.0);
         let (Some(view), Ok(library)) = (&self.particle_view, &self.library) else {
+            let has_particles = self.library.as_ref().is_ok_and(|l| {
+                l.mods().iter().any(|m| m.enabled && m.kinds.contains(&Kind::Particles))
+            });
+            let text = if self.job.is_some() {
+                "Reading particle effects…"
+            } else if !has_particles {
+                "Turn on a mod with particle effects to choose its effects here."
+            } else {
+                "Click Refresh to read the particle effects."
+            };
+            ui.label(RichText::new(text).color(super::style::TEXT_WEAK));
             return;
         };
         let mut owners = HashMap::new();
@@ -73,13 +99,9 @@ impl FastloadApp {
             }
         }
         let mut change = None;
-        let mut close = false;
-        let modal = egui::Modal::new(egui::Id::unique("particle-effects")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 60.0).clamp(200.0, 640.0));
-            ui.heading("Particle effects");
-            ui.label("Selected edits use load order. Unchanged effects come from TF2.");
+        {
             egui::ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() * 0.65)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (path, error) in &view.errors {
                         ui.colored_label(ERR_COLOR, format!("{path}: {error}"));
@@ -128,8 +150,7 @@ impl FastloadApp {
                         });
                     }
                 });
-            close = ui.button("Done").clicked();
-        });
+        }
         if let Some(pick) = change
             && let Ok(library) = &mut self.library
             && let Err(e) = library.select_particle(
@@ -141,9 +162,6 @@ impl FastloadApp {
             )
         {
             self.status = Status::error(format!("Couldn't save particle choice: {e:#}"));
-        }
-        if close || modal.should_close() {
-            self.particle_view = None;
         }
     }
 }

@@ -44,6 +44,7 @@ enum Filter {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Mods,
+    Particles,
     Settings,
 }
 
@@ -95,8 +96,13 @@ pub struct FastloadApp {
     job: Option<Job>,
     /// Paths dropped while a job was running; added when it finishes.
     queued_imports: Vec<PathBuf>,
-    /// Mod waiting for a second click on Remove.
-    confirm_remove: Option<String>,
+    /// Mod waiting for a second click on Remove, and when the first click was.
+    /// It goes back to "Remove" after a few seconds.
+    confirm_remove: Option<(String, std::time::Instant)>,
+    /// Mod being renamed, with the name typed so far.
+    renaming: Option<(String, String)>,
+    /// Focus the rename box on the next frame.
+    focus_rename: bool,
     casual_preloader: bool,
     /// Backups of originals moved out of tf/custom, while the restore
     /// dialog is open.
@@ -165,6 +171,8 @@ impl FastloadApp {
             job: None,
             queued_imports: Vec::new(),
             confirm_remove: None,
+            renaming: None,
+            focus_rename: false,
             restore_sets: None,
             checks: Checks::default(),
             scan_results: None,
@@ -797,17 +805,13 @@ impl FastloadApp {
             return;
         }
 
-        if mods
-            .iter()
-            .any(|m| m.enabled && m.kinds.contains(&Kind::Particles))
-            && ui
-                .add_enabled(
-                    self.install.is_some(),
-                    egui::Button::new("Choose particle effects"),
-                )
-                .clicked()
-        {
-            self.inspect_particles(ui.ctx());
+
+        const CONFIRM_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+        if let Some((_, since)) = &self.confirm_remove {
+            match CONFIRM_FOR.checked_sub(since.elapsed()) {
+                Some(left) => ui.ctx().request_repaint_after(left),
+                None => self.confirm_remove = None,
+            }
         }
 
         let query = self.search.trim().to_lowercase();
@@ -894,7 +898,6 @@ impl FastloadApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let count = mods.len();
                 for &index in &visible {
                     let m = &mods[index];
                     // The whole card can be dragged. Its drag area is registered
@@ -906,6 +909,7 @@ impl FastloadApp {
                         .id_salt(("mod-card", m.id.as_str()))
                         .sense(egui::Sense::drag());
                     let row = ui.scope_builder(card_ui, |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
                         style::card(false, m.enabled).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
@@ -923,12 +927,41 @@ impl FastloadApp {
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
                                         order_badge(ui, index + 1);
-                                        let name = RichText::new(&m.name).size(15.5).strong();
-                                        ui.label(if m.enabled {
-                                            name.color(style::TEXT)
-                                        } else {
-                                            name.color(style::TEXT_WEAK)
-                                        });
+                                        match &mut self.renaming {
+                                            Some((id, typed)) if *id == m.id => {
+                                                let edit = ui.add(
+                                                    egui::TextEdit::singleline(typed)
+                                                        .desired_width(240.0)
+                                                        .hint_text("Mod name"),
+                                                );
+                                                if self.focus_rename {
+                                                    edit.request_focus();
+                                                    self.focus_rename = false;
+                                                }
+                                                if edit.lost_focus() {
+                                                    let cancel = ui.input(|i| {
+                                                        i.key_pressed(egui::Key::Escape)
+                                                    });
+                                                    let id = m.id.clone();
+                                                    let name = typed.trim().to_owned();
+                                                    action = Some(Box::new(move |app: &mut Self| {
+                                                        app.renaming = None;
+                                                        if !cancel && !name.is_empty() {
+                                                            app.change_library(|l| l.rename(&id, &name));
+                                                        }
+                                                    }));
+                                                }
+                                            }
+                                            _ => {
+                                                let name =
+                                                    RichText::new(&m.name).size(15.5).strong();
+                                                ui.label(if m.enabled {
+                                                    name.color(style::TEXT)
+                                                } else {
+                                                    name.color(style::TEXT_WEAK)
+                                                });
+                                            }
+                                        }
                                     });
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -980,46 +1013,47 @@ impl FastloadApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let confirming =
-                                            self.confirm_remove.as_deref() == Some(&m.id);
+                                        let confirming = self
+                                            .confirm_remove
+                                            .as_ref()
+                                            .is_some_and(|(id, _)| *id == m.id);
                                         let remove = if confirming {
                                             egui::Button::new(
-                                                RichText::new("Really remove?").color(ERR_COLOR),
+                                                RichText::new("Are you sure?").color(ERR_COLOR),
                                             )
                                         } else {
-                                            egui::Button::new(
-                                                RichText::new("Remove").color(style::TEXT_WEAK),
-                                            )
-                                            .frame(false)
+                                            egui::Button::new("Remove")
                                         };
                                         if ui
                                             .add(remove)
-                                            .on_hover_text("Delete this mod from Fastload")
+                                            .on_hover_text(if confirming {
+                                                "Click again to delete this mod from Fastload"
+                                            } else {
+                                                "Delete this mod from Fastload"
+                                            })
                                             .clicked()
                                         {
                                             let id = m.id.clone();
                                             action = Some(Box::new(move |app: &mut Self| {
-                                                if app.confirm_remove.as_deref() == Some(&id) {
+                                                if confirming {
                                                     app.confirm_remove = None;
                                                     app.change_library(|l| l.remove(&id));
                                                 } else {
-                                                    app.confirm_remove = Some(id);
+                                                    app.confirm_remove =
+                                                        Some((id, std::time::Instant::now()));
                                                 }
                                             }));
                                         }
-                                        for (up, target, enabled, hint) in [
-                                            (false, index + 1, index + 1 < count, "Move down"),
-                                            (true, index.saturating_sub(1), index > 0, "Move up"),
-                                        ] {
-                                            if arrow_button(ui, up, enabled)
-                                                .on_hover_text(hint)
-                                                .clicked()
-                                            {
-                                                let id = m.id.clone();
-                                                action = Some(Box::new(move |app: &mut Self| {
-                                                    app.change_library(|l| l.move_to(&id, target));
-                                                }));
-                                            }
+                                        if style::icon_button(ui, style::Icon::Pencil, None)
+                                            .on_hover_text("Rename")
+                                            .clicked()
+                                        {
+                                            let id = m.id.clone();
+                                            let name = m.name.clone();
+                                            action = Some(Box::new(move |app: &mut Self| {
+                                                app.renaming = Some((id, name));
+                                                app.focus_rename = true;
+                                            }));
                                         }
                                     },
                                 );
@@ -1079,10 +1113,11 @@ impl FastloadApp {
             });
 
         if let Some(action) = action {
-            // Any click other than a confirmation cancels a pending remove.
-            let pending = self.confirm_remove.clone();
+            // Any other action cancels a pending remove.
+            let pending = self.confirm_remove.as_ref().map(|(id, _)| id.clone());
             action(self);
-            if self.confirm_remove == pending && pending.is_some() {
+            let still = self.confirm_remove.as_ref().map(|(id, _)| id.clone());
+            if pending.is_some() && still == pending {
                 self.confirm_remove = None;
             }
         }
@@ -1106,34 +1141,18 @@ impl FastloadApp {
                 ui.add_space(14.0);
                 for (page, label, badge) in [
                     (Page::Mods, "Mods", Some(count)),
+                    (Page::Particles, "Particles", None),
                     (Page::Settings, "Settings", None),
                 ] {
                     if nav_item(ui, label, badge, self.page == page).clicked() {
+                        // Read the particle effects fresh each time the tab opens.
+                        if page == Page::Particles && self.page != page && self.job.is_none() {
+                            self.particle_view = None;
+                            self.inspect_particles(ui.ctx());
+                        }
                         self.page = page;
                     }
                 }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    let (dot, text) = match &self.install {
-                        Some(_) => (OK_COLOR, "TF2 found"),
-                        None => (ERR_COLOR, "TF2 not found"),
-                    };
-                    let response = ui
-                        .horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 4.0, dot);
-                            ui.label(RichText::new(text).color(style::TEXT_WEAK).small());
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if response
-                        .on_hover_text("TF2 folder settings")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        self.page = Page::Settings;
-                    }
-                });
             });
     }
 
@@ -1228,26 +1247,24 @@ impl FastloadApp {
         }
 
         ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(job) = &self.job {
-                    ui.label(RichText::new(&job.label).color(style::TEXT_WEAK));
-                    ui.spinner();
-                    return;
-                }
+            if let Some(job) = &self.job {
+                ui.spinner();
+                ui.label(RichText::new(&job.label).color(style::TEXT_WEAK));
+            } else {
                 let can_apply = self.install.is_some();
                 let button = if needs_build {
-                    style::primary_button("Apply to TF2")
+                    style::primary_button("Apply")
                 } else {
-                    egui::Button::new(RichText::new("Apply to TF2").strong())
-                        .min_size(egui::vec2(140.0, 32.0))
+                    style::secondary_button("Apply")
                 };
-                let response = ui
+                if ui
                     .add_enabled(can_apply, button)
-                    .on_hover_text("Build the mods that are on into one VPK in tf/custom");
-                if response.clicked() {
+                    .on_hover_text("Build the mods that are on into one VPK in tf/custom")
+                    .clicked()
+                {
                     self.build(ui.ctx());
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 if self.install.is_none() {
                     ui.label(RichText::new("Find TF2 first").color(style::TEXT_WEAK));
                 } else if needs_build {
@@ -1255,14 +1272,13 @@ impl FastloadApp {
                 } else {
                     ui.label(RichText::new(format!("Up to date · {on} on")).color(OK_COLOR));
                 }
-                // The status message fills the space on the left.
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if let Some(status) = &self.status {
-                        let color = if status.is_error { ERR_COLOR } else { style::TEXT_WEAK };
-                        ui.add(egui::Label::new(RichText::new(&status.text).color(color)).wrap());
-                    }
-                });
-            });
+            }
+            // The last message, shortened to fit; hover for all of it.
+            if let Some(status) = &self.status {
+                ui.add_space(8.0);
+                let color = if status.is_error { ERR_COLOR } else { style::TEXT_WEAK };
+                ui.add(egui::Label::new(RichText::new(&status.text).color(color)).truncate());
+            }
         });
         if self.casual_preloader {
             ui.label(
@@ -1358,10 +1374,10 @@ impl eframe::App for FastloadApp {
                     ui.add_space(6.0);
                     ui.add_enabled_ui(self.job.is_none(), |ui| self.mod_list(ui));
                 }
+                (Ok(_), Page::Particles) => self.particles_page(ui),
                 (Ok(_), Page::Settings) => self.settings_page(ui),
             });
 
-        self.particle_picker(&ctx);
         self.restore_dialog(&ctx);
         self.scan_dialog(&ctx);
         self.paint_drop_hint(&ctx);
@@ -1370,37 +1386,6 @@ impl eframe::App for FastloadApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
     }
-}
-
-/// A small button with a triangle pointing up or down. Drawn rather than
-/// typed, since egui's built-in fonts have no arrow characters.
-fn arrow_button(ui: &mut egui::Ui, up: bool, enabled: bool) -> egui::Response {
-    let response = ui.add_enabled(
-        enabled,
-        egui::Button::new("").min_size(egui::vec2(24.0, 20.0)),
-    );
-    let color = ui.style().interact(&response).fg_stroke.color;
-    let c = response.rect.center();
-    let (w, h) = (5.0, 3.5);
-    let points = if up {
-        vec![
-            egui::pos2(c.x - w, c.y + h),
-            egui::pos2(c.x + w, c.y + h),
-            egui::pos2(c.x, c.y - h),
-        ]
-    } else {
-        vec![
-            egui::pos2(c.x - w, c.y - h),
-            egui::pos2(c.x + w, c.y - h),
-            egui::pos2(c.x, c.y + h),
-        ]
-    };
-    ui.painter().add(egui::Shape::convex_polygon(
-        points,
-        color,
-        egui::Stroke::NONE,
-    ));
-    response
 }
 
 /// A mod's compatibility report: a one-line summary that opens to the details.
@@ -1511,10 +1496,6 @@ fn nav_item(ui: &mut egui::Ui, label: &str, badge: Option<usize>, selected: bool
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, 6.0, fill);
-    if selected {
-        let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 8.0), egui::vec2(3.0, 18.0));
-        ui.painter().rect_filled(bar, 2.0, ACCENT);
-    }
     let color = if selected { style::TEXT } else { style::TEXT_WEAK };
     ui.painter().text(
         rect.left_center() + egui::vec2(14.0, 0.0),

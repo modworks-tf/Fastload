@@ -3,9 +3,14 @@
 
 use eframe::egui::{self, RichText};
 
-use super::style::{self, TEXT_WEAK};
+use super::style::{self, Icon, TEXT_WEAK};
 use super::{ERR_COLOR, FastloadApp, OK_COLOR, Page, capitalize};
 use fastload::mods;
+
+/// Width of the setup content column.
+const COLUMN: f32 = 520.0;
+/// Width of two side-by-side buttons (each 140, with spacing between).
+const BUTTON_PAIR: f32 = 140.0 * 2.0 + 8.0;
 
 #[derive(Default)]
 pub struct Setup {
@@ -24,43 +29,48 @@ enum Step {
 }
 
 impl FastloadApp {
-    /// Draws the setup screen. Returns once the user finishes or skips.
+    /// Draws the setup screen until the user finishes or skips it.
     pub(super) fn setup_screen(&mut self, ui: &mut egui::Ui) {
         let Some(setup) = &self.setup else { return };
         let step_game = setup.step == Step::Game;
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.set_max_width(520.0);
-                ui.add_space(36.0);
-                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(72.0, 72.0)));
-                ui.add_space(10.0);
-                ui.label(RichText::new("Welcome to Fastload").size(26.0).strong());
-                ui.label(
-                    RichText::new(if step_game {
-                        "Step 1 of 2: find Team Fortress 2"
-                    } else {
-                        "Step 2 of 2: import your mods"
-                    })
-                    .color(TEXT_WEAK),
-                );
-                ui.add_space(18.0);
-            });
-            ui.vertical_centered(|ui| {
-                ui.set_max_width(520.0);
-                if step_game {
-                    self.setup_game_step(ui);
-                } else {
-                    self.setup_import_step(ui);
-                }
-            });
+            // Scrolls when the window is too small to show everything.
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.set_max_width(COLUMN);
+                        ui.add_space(28.0);
+                        ui.add(
+                            egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(72.0, 72.0)),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Welcome to Fastload").size(26.0).strong());
+                        ui.label(
+                            RichText::new(if step_game {
+                                "Step 1 of 2: find Team Fortress 2"
+                            } else {
+                                "Step 2 of 2: import your mods"
+                            })
+                            .color(TEXT_WEAK),
+                        );
+                        ui.add_space(18.0);
+                        if step_game {
+                            self.setup_game_step(ui);
+                        } else {
+                            self.setup_import_step(ui);
+                        }
+                        ui.add_space(20.0);
+                    });
+                });
         });
     }
 
     fn setup_game_step(&mut self, ui: &mut egui::Ui) {
         style::card(false, true).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            match self.install.clone() {
+            ui.vertical_centered(|ui| match self.install.clone() {
                 Some(install) => {
                     ui.label(
                         RichText::new("Found Team Fortress 2")
@@ -74,7 +84,7 @@ impl FastloadApp {
                             .small(),
                     );
                     ui.add_space(4.0);
-                    if ui.button("Use a different folder…").clicked() {
+                    if style::icon_button(ui, Icon::Folder, Some("Change folder")).clicked() {
                         self.choose_tf2_folder();
                     }
                 }
@@ -91,8 +101,8 @@ impl FastloadApp {
                         .color(TEXT_WEAK),
                     );
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Choose folder…").clicked() {
+                    style::centered_row(ui, 260.0, |ui| {
+                        if style::icon_button(ui, Icon::Folder, Some("Choose folder")).clicked() {
                             self.choose_tf2_folder();
                         }
                         if ui.button("Search again").clicked() {
@@ -100,7 +110,7 @@ impl FastloadApp {
                         }
                     });
                 }
-            }
+            });
         });
         ui.add_space(16.0);
         let found = self.install.is_some();
@@ -135,17 +145,19 @@ impl FastloadApp {
         if found.is_empty() {
             style::card(false, true).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("No mods to import").strong());
-                ui.label(
-                    RichText::new(
-                        "There's nothing in tf/custom that Fastload manages yet. You can add \
-                         mods any time by dropping them on the window.",
-                    )
-                    .color(TEXT_WEAK),
-                );
-                if let Some(error) = &setup.scan_error {
-                    ui.label(RichText::new(error).color(ERR_COLOR).small());
-                }
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("No mods to import").strong());
+                    ui.label(
+                        RichText::new(
+                            "There's nothing in tf/custom that Fastload manages yet. You can \
+                             add mods any time by dropping them on the window.",
+                        )
+                        .color(TEXT_WEAK),
+                    );
+                    if let Some(error) = &setup.scan_error {
+                        ui.label(RichText::new(error).color(ERR_COLOR).small());
+                    }
+                });
             });
             ui.add_space(16.0);
             if ui.add(style::primary_button("Finish")).clicked() {
@@ -163,21 +175,17 @@ impl FastloadApp {
             ui.add_space(6.0);
             style::card(false, true).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        for (item, selected) in found.iter_mut() {
-                            ui.horizontal(|ui| {
-                                style::toggle(ui, selected);
-                                ui.label(RichText::new(&item.name).strong());
-                                ui.label(
-                                    RichText::new(if item.is_vpk { "VPK" } else { "folder" })
-                                        .color(TEXT_WEAK)
-                                        .small(),
-                                );
-                            });
-                        }
+                for (item, selected) in found.iter_mut() {
+                    ui.horizontal(|ui| {
+                        style::toggle(ui, selected);
+                        ui.label(RichText::new(&item.name).strong());
+                        ui.label(
+                            RichText::new(if item.is_vpk { "VPK" } else { "folder" })
+                                .color(TEXT_WEAK)
+                                .small(),
+                        );
                     });
+                }
             });
             ui.add_space(6.0);
             ui.label(
@@ -191,7 +199,7 @@ impl FastloadApp {
             );
             ui.add_space(14.0);
             let count = found.iter().filter(|(_, on)| *on).count();
-            ui.horizontal(|ui| {
+            style::centered_row(ui, BUTTON_PAIR, |ui| {
                 let label = match count {
                     0 => "Import".to_owned(),
                     1 => "Import 1 mod".to_owned(),
@@ -209,7 +217,7 @@ impl FastloadApp {
                             .collect(),
                     );
                 }
-                if ui.button("Skip for now").clicked() {
+                if ui.add(style::secondary_button("Skip")).clicked() {
                     finish = Some(Vec::new());
                 }
             });

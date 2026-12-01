@@ -153,3 +153,106 @@ pub fn primary_button(text: &str) -> egui::Button<'static> {
     .corner_radius(6.0)
     .min_size(Vec2::new(140.0, 32.0))
 }
+
+/// The secondary action next to [`primary_button`], the same size.
+pub fn secondary_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.to_owned()).strong())
+        .corner_radius(6.0)
+        .min_size(Vec2::new(140.0, 32.0))
+}
+
+/// Lays out buttons of a known total width centred in the available space.
+pub fn centered_row<R>(
+    ui: &mut egui::Ui,
+    total_width: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - total_width) / 2.0).max(0.0));
+        add(ui)
+    })
+    .inner
+}
+
+/// Small drawn icons (egui's built-in fonts have no icon glyphs).
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Folder,
+    Pencil,
+}
+
+/// A button with an icon and an optional label, styled like other buttons.
+pub fn icon_button(ui: &mut egui::Ui, icon: Icon, label: Option<&str>) -> egui::Response {
+    let pad = ui.spacing().button_padding;
+    let icon_size = Vec2::new(14.0, 14.0);
+    let galley = label.map(|text| {
+        egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        )
+    });
+    let text_width = galley.as_ref().map_or(0.0, |g| g.size().x + 6.0);
+    let size = Vec2::new(
+        pad.x * 2.0 + icon_size.x + text_width,
+        ui.spacing().interact_size.y,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        ui.painter().rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            StrokeKind::Inside,
+        );
+        let color = visuals.text_color();
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + pad.x, rect.center().y - icon_size.y / 2.0),
+            icon_size,
+        );
+        paint_icon(ui.painter(), icon, icon_rect, color);
+        if let Some(galley) = galley {
+            let pos = egui::pos2(
+                icon_rect.right() + 6.0,
+                rect.center().y - galley.size().y / 2.0,
+            );
+            ui.painter().galley(pos, galley, color);
+        }
+    }
+    response
+}
+
+fn paint_icon(painter: &egui::Painter, icon: Icon, r: egui::Rect, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    match icon {
+        Icon::Folder => {
+            // A tab on the top left, then the folder body.
+            let body = egui::Rect::from_min_max(
+                egui::pos2(r.left(), r.top() + 4.0),
+                egui::pos2(r.right(), r.bottom() - 1.0),
+            );
+            let tab = vec![
+                egui::pos2(r.left(), r.top() + 4.0),
+                egui::pos2(r.left(), r.top() + 1.5),
+                egui::pos2(r.left() + 5.0, r.top() + 1.5),
+                egui::pos2(r.left() + 6.5, r.top() + 4.0),
+            ];
+            painter.add(egui::Shape::line(tab, stroke));
+            painter.rect_stroke(body, 1.5, stroke, StrokeKind::Inside);
+        }
+        Icon::Pencil => {
+            // A diagonal body with a pointed tip at the bottom left.
+            let tip = egui::pos2(r.left() + 1.5, r.bottom() - 1.5);
+            let end = egui::pos2(r.right() - 1.5, r.top() + 1.5);
+            let dir = (end - tip).normalized();
+            let side = egui::vec2(-dir.y, dir.x) * 2.2;
+            let neck = tip + dir * 4.0;
+            let outline = vec![tip, neck + side, end + side, end - side, neck - side, tip];
+            painter.add(egui::Shape::line(outline, stroke));
+            painter.line_segment([neck + side, neck - side], stroke);
+        }
+    }
+}
