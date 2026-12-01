@@ -1,6 +1,8 @@
 //! The Fastload window.
 
 mod particle_picker;
+mod setup;
+mod style;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use fastload::mods::{self, BuildPlan, BuildReport, Conflicts, Kind, Library, PreparedMod};
 use fastload::check::{self, GameIndex, Severity};
+use fastload::logo;
 use fastload::tf2::{self, Tf2Install};
 
 const SETTINGS_KEY: &str = "settings";
@@ -26,6 +29,22 @@ const ACCENT: Color32 = Color32::from_rgb(0x02, 0xA9, 0xFF);
 struct Settings {
     /// A `tf/` folder the user picked by hand. Used before auto-detection.
     manual_tf_dir: Option<PathBuf>,
+    /// Whether the first-run setup has been completed or skipped.
+    setup_done: bool,
+}
+
+/// Narrows the mod list to mods that need attention.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    Overlaps,
+    Problems,
+}
+
+/// The pages in the sidebar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Mods,
+    Settings,
 }
 
 struct Status {
@@ -86,6 +105,13 @@ pub struct FastloadApp {
     /// Results of a tf/custom scan waiting for the user, with each item's
     /// "add" checkbox.
     scan_results: Option<Vec<(mods::Unmanaged, bool)>>,
+    page: Page,
+    /// Filters the mod list by name or label.
+    search: String,
+    filter: Option<Filter>,
+    logo: egui::TextureHandle,
+    /// The first-run setup, while it's showing.
+    setup: Option<setup::Setup>,
 }
 
 /// The compatibility checker's state. Checks run on a background thread
@@ -116,7 +142,19 @@ impl FastloadApp {
         let library = Library::default_dir()
             .ok_or_else(|| "can't find your app data folder".to_owned())
             .and_then(|dir| Library::open(dir).map_err(|e| format!("{e:#}")));
+        style::apply(&cc.egui_ctx);
+        let logo = cc.egui_ctx.load_texture(
+            "logo",
+            egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::rasterize(128)),
+            egui::TextureOptions::LINEAR,
+        );
+        let setup = (!settings.setup_done).then(setup::Setup::default);
         let mut app = Self {
+            page: Page::Mods,
+            search: String::new(),
+            filter: None,
+            logo,
+            setup,
             material_warnings: Vec::new(),
             settings,
             install: None,
@@ -695,48 +733,47 @@ impl FastloadApp {
         });
     }
 
-    fn mods_header(&mut self, ui: &mut egui::Ui) {
+    fn mods_toolbar(&mut self, ui: &mut egui::Ui) {
+        let busy = self.job.is_some();
         ui.horizontal(|ui| {
             ui.heading("Mods");
-            ui.add_space(8.0);
-            let busy = self.job.is_some();
-            if ui
-                .add_enabled(!busy, egui::Button::new("Add folder…"))
-                .clicked()
-                && let Some(dirs) = rfd::FileDialog::new()
-                    .set_title("Add mod folders")
-                    .pick_folders()
-            {
-                self.import(ui.ctx(), dirs);
-            }
-            if ui
-                .add_enabled(!busy, egui::Button::new("Add .zip or .vpk…"))
-                .clicked()
-                && let Some(files) = rfd::FileDialog::new()
-                    .set_title("Add mods")
-                    .add_filter("Mods", &["zip", "vpk"])
-                    .pick_files()
-            {
-                self.import(ui.ctx(), files);
-            }
-            ui.label(RichText::new("or drop them on this window").weak());
+            ui.add_space(10.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Search mods or labels")
+                    .desired_width(230.0),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_scan = !busy && self.install.is_some();
-                if ui
-                    .add_enabled(can_scan, egui::Button::new("Scan tf/custom"))
-                    .on_hover_text("Find mods in TF2's custom folder that aren't in Fastload yet")
-                    .on_disabled_hover_text("Find TF2 first")
-                    .clicked()
-                {
-                    self.scan_custom();
-                }
-                if ui
-                    .add_enabled(can_scan, egui::Button::new("Restore originals…"))
-                    .on_hover_text("Put mods that Apply moved out of tf/custom back there")
-                    .clicked()
-                {
-                    self.open_restore();
-                }
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.menu_button(RichText::new("Add mods").strong(), |ui| {
+                        if ui.button("Folders…").clicked() {
+                            ui.close();
+                            if let Some(dirs) =
+                                rfd::FileDialog::new().set_title("Add mod folders").pick_folders()
+                            {
+                                self.import(ui.ctx(), dirs);
+                            }
+                        }
+                        if ui.button(".zip or .vpk files…").clicked() {
+                            ui.close();
+                            if let Some(files) = rfd::FileDialog::new()
+                                .set_title("Add mods")
+                                .add_filter("Mods", &["zip", "vpk"])
+                                .pick_files()
+                            {
+                                self.import(ui.ctx(), files);
+                            }
+                        }
+                    });
+                    if ui
+                        .add_enabled(self.install.is_some(), egui::Button::new("Scan tf/custom"))
+                        .on_hover_text("Find mods in TF2's custom folder that aren't in Fastload yet")
+                        .on_disabled_hover_text("Find TF2 first")
+                        .clicked()
+                    {
+                        self.scan_custom();
+                    }
+                });
             });
         });
         if let Some(error) = &self.checks.error {
@@ -748,10 +785,14 @@ impl FastloadApp {
         let Ok(library) = &self.library else { return };
         let mods: Vec<mods::Mod> = library.mods().to_vec();
         if mods.is_empty() {
-            ui.add_space(24.0);
+            ui.add_space(48.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No mods yet").size(16.0));
-                ui.label(RichText::new("Add a mod folder, .zip or .vpk to get started.").weak());
+                ui.label(RichText::new("No mods yet").size(19.0).strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Drop a mod folder, .zip or .vpk on this window, or use Add mods.")
+                        .color(style::TEXT_WEAK),
+                );
             });
             return;
         }
@@ -768,8 +809,81 @@ impl FastloadApp {
         {
             self.inspect_particles(ui.ctx());
         }
-        ui.weak("Higher in the list wins when mods change the same file or particle effect.");
-        ui.add_space(4.0);
+
+        let query = self.search.trim().to_lowercase();
+        let visible: Vec<usize> = (0..mods.len())
+            .filter(|&i| matches_search(&mods[i], &query))
+            .filter(|&i| match self.filter {
+                None => true,
+                Some(Filter::Overlaps) => self.conflicts.get(&mods[i].id).is_some(),
+                Some(Filter::Problems) => self
+                    .checks
+                    .reports
+                    .get(&mods[i].id)
+                    .is_some_and(|r| r.count(Severity::Problem) > 0),
+            })
+            .collect();
+        let on = mods.iter().filter(|m| m.enabled).count();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} {} · {on} on",
+                    mods.len(),
+                    if mods.len() == 1 { "mod" } else { "mods" }
+                ))
+                .color(style::TEXT_WEAK),
+            );
+                // Summary chips; clicking one shows only those mods.
+                let ids: Vec<String> = self
+                    .library
+                    .as_ref()
+                    .map(|l| l.mods().iter().map(|m| m.id.clone()).collect())
+                    .unwrap_or_default();
+                let overlaps = ids.iter().filter(|id| self.conflicts.get(id).is_some()).count();
+                let problems = ids
+                    .iter()
+                    .filter(|id| {
+                        self.checks
+                            .reports
+                            .get(*id)
+                            .is_some_and(|r| r.count(Severity::Problem) > 0)
+                    })
+                    .count();
+                for (filter, n, one, many, color) in [
+                    (Filter::Overlaps, overlaps, "overlap", "overlaps", WARN_COLOR),
+                    (Filter::Problems, problems, "mod with problems", "mods with problems", ERR_COLOR),
+                ] {
+                    if n == 0 {
+                        if self.filter == Some(filter) {
+                            self.filter = None;
+                        }
+                        continue;
+                    }
+                    let text = format!("{n} {}", if n == 1 { one } else { many });
+                    let active = self.filter == Some(filter);
+                    if filter_chip(ui, &text, color, active)
+                        .on_hover_text(if active { "Show all mods" } else { "Show only these mods" })
+                        .clicked()
+                    {
+                        self.filter = if active { None } else { Some(filter) };
+                    }
+                }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Drag mods to reorder. Higher in the list wins.")
+                        .color(style::TEXT_WEAK)
+                        .small(),
+                );
+            });
+        });
+        ui.add_space(2.0);
+        if visible.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("No mods match the search or filter.").color(style::TEXT_WEAK));
+            });
+            return;
+        }
         let names = |id: &str| {
             mods.iter()
                 .find(|m| m.id == id)
@@ -778,138 +892,173 @@ impl FastloadApp {
 
         let mut action: Option<Action> = None;
         egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 let count = mods.len();
-                for (index, m) in mods.iter().enumerate() {
-                    let row = egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            // Drag the grip to move the mod; the payload is its id.
-                            let grip_id = egui::Id::unique(("mod-drag", m.id.as_str()));
-                            ui.dnd_drag_source(grip_id, m.id.clone(), drag_grip)
-                                .response
-                                .on_hover_cursor(egui::CursorIcon::Grab)
-                                .on_hover_text("Drag to change the order");
-                            let mut enabled = m.enabled;
-                            if ui
-                                .checkbox(&mut enabled, "")
-                                .on_hover_text("Turn on or off")
-                                .changed()
-                            {
-                                let id = m.id.clone();
-                                action = Some(Box::new(move |app: &mut Self| {
-                                    app.change_library(|l| l.set_enabled(&id, enabled));
-                                }));
-                            }
-                            ui.vertical(|ui| {
-                                let name = RichText::new(&m.name).strong();
-                                ui.label(if m.enabled { name } else { name.weak() });
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    for kind in &m.kinds {
-                                        kind_tag(ui, *kind);
+                for &index in &visible {
+                    let m = &mods[index];
+                    // The whole card can be dragged. Its drag area is registered
+                    // before (underneath) the card's controls, so switches and
+                    // buttons still get their clicks.
+                    let being_dragged = egui::DragAndDrop::payload::<String>(ui.ctx())
+                        .is_some_and(|dragged| *dragged == m.id);
+                    let card_ui = egui::UiBuilder::new()
+                        .id_salt(("mod-card", m.id.as_str()))
+                        .sense(egui::Sense::drag());
+                    let row = ui.scope_builder(card_ui, |ui| {
+                        style::card(false, m.enabled).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let mut enabled = m.enabled;
+                                if style::toggle(ui, &mut enabled)
+                                    .on_hover_text(if m.enabled { "On" } else { "Off" })
+                                    .changed()
+                                {
+                                    let id = m.id.clone();
+                                    action = Some(Box::new(move |app: &mut Self| {
+                                        app.change_library(|l| l.set_enabled(&id, enabled));
+                                    }));
+                                }
+                                ui.add_space(4.0);
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        order_badge(ui, index + 1);
+                                        let name = RichText::new(&m.name).size(15.5).strong();
+                                        ui.label(if m.enabled {
+                                            name.color(style::TEXT)
+                                        } else {
+                                            name.color(style::TEXT_WEAK)
+                                        });
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for kind in &m.kinds {
+                                            kind_tag(ui, *kind);
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} {} · {}",
+                                                m.files,
+                                                if m.files == 1 { "file" } else { "files" },
+                                                format_bytes(m.bytes)
+                                            ))
+                                            .color(style::TEXT_WEAK)
+                                            .small(),
+                                        );
+                                    });
+                                    if let Some(c) = self.conflicts.get(&m.id) {
+                                        for (other, n) in &c.overridden_by {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{n} {} replaced by {}",
+                                                    plural(*n),
+                                                    names(other)
+                                                ))
+                                                .color(WARN_COLOR)
+                                                .small(),
+                                            );
+                                        }
+                                        for (other, n) in &c.overrides {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Replaces {n} {} from {}",
+                                                    plural(*n),
+                                                    names(other)
+                                                ))
+                                                .color(ACCENT)
+                                                .small(),
+                                            );
+                                        }
                                     }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} {} · {}",
-                                            m.files,
-                                            if m.files == 1 { "file" } else { "files" },
-                                            format_bytes(m.bytes)
-                                        ))
-                                        .weak()
-                                        .small(),
+                                    issues_view(
+                                        ui,
+                                        &m.id,
+                                        self.checks.reports.get(&m.id),
+                                        self.checks.running.is_some(),
                                     );
                                 });
-                                if let Some(c) = self.conflicts.get(&m.id) {
-                                    for (other, n) in &c.overridden_by {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{n} {} replaced by {}",
-                                                plural(*n),
-                                                names(other)
-                                            ))
-                                            .color(WARN_COLOR)
-                                            .small(),
-                                        );
-                                    }
-                                    for (other, n) in &c.overrides {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Replaces {n} {} from {}",
-                                                plural(*n),
-                                                names(other)
-                                            ))
-                                            .color(ACCENT)
-                                            .small(),
-                                        );
-                                    }
-                                }
-                                issues_view(
-                                    ui,
-                                    &m.id,
-                                    self.checks.reports.get(&m.id),
-                                    self.checks.running.is_some(),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let confirming = self.confirm_remove.as_deref() == Some(&m.id);
-                                    let remove = if confirming {
-                                        egui::Button::new(
-                                            RichText::new("Really remove?").color(ERR_COLOR),
-                                        )
-                                    } else {
-                                        egui::Button::new("Remove")
-                                    };
-                                    if ui
-                                        .add(remove)
-                                        .on_hover_text("Delete this mod from Fastload")
-                                        .clicked()
-                                    {
-                                        let id = m.id.clone();
-                                        action = Some(Box::new(move |app: &mut Self| {
-                                            if app.confirm_remove.as_deref() == Some(&id) {
-                                                app.confirm_remove = None;
-                                                app.change_library(|l| l.remove(&id));
-                                            } else {
-                                                app.confirm_remove = Some(id);
-                                            }
-                                        }));
-                                    }
-                                    for (up, target, enabled, hint) in [
-                                        (false, index + 1, index + 1 < count, "Lower priority"),
-                                        (
-                                            true,
-                                            index.saturating_sub(1),
-                                            index > 0,
-                                            "Higher priority",
-                                        ),
-                                    ] {
-                                        if arrow_button(ui, up, enabled)
-                                            .on_hover_text(hint)
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let confirming =
+                                            self.confirm_remove.as_deref() == Some(&m.id);
+                                        let remove = if confirming {
+                                            egui::Button::new(
+                                                RichText::new("Really remove?").color(ERR_COLOR),
+                                            )
+                                        } else {
+                                            egui::Button::new(
+                                                RichText::new("Remove").color(style::TEXT_WEAK),
+                                            )
+                                            .frame(false)
+                                        };
+                                        if ui
+                                            .add(remove)
+                                            .on_hover_text("Delete this mod from Fastload")
                                             .clicked()
                                         {
                                             let id = m.id.clone();
                                             action = Some(Box::new(move |app: &mut Self| {
-                                                app.change_library(|l| l.move_to(&id, target));
+                                                if app.confirm_remove.as_deref() == Some(&id) {
+                                                    app.confirm_remove = None;
+                                                    app.change_library(|l| l.remove(&id));
+                                                } else {
+                                                    app.confirm_remove = Some(id);
+                                                }
                                             }));
                                         }
-                                    }
-                                },
-                            );
+                                        for (up, target, enabled, hint) in [
+                                            (false, index + 1, index + 1 < count, "Move down"),
+                                            (true, index.saturating_sub(1), index > 0, "Move up"),
+                                        ] {
+                                            if arrow_button(ui, up, enabled)
+                                                .on_hover_text(hint)
+                                                .clicked()
+                                            {
+                                                let id = m.id.clone();
+                                                action = Some(Box::new(move |app: &mut Self| {
+                                                    app.change_library(|l| l.move_to(&id, target));
+                                                }));
+                                            }
+                                        }
+                                    },
+                                );
+                            });
                         });
                     });
+                    if row.response.drag_started() {
+                        egui::DragAndDrop::set_payload(ui.ctx(), m.id.clone());
+                    }
+                    if being_dragged {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        // Dim the card that's being moved.
+                        ui.painter().rect_filled(row.response.rect, 8.0, style::BG.gamma_multiply(0.6));
+                    } else if row.response.contains_pointer() {
+                        ui.painter().rect_stroke(
+                            row.response.rect,
+                            8.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x44, 0x4B, 0x59)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.add_space(2.0);
 
-                    // Dropping a mod on this row puts it above or below it,
+                    // Dropping a mod on this card puts it above or below it,
                     // depending on which half the pointer is over.
                     let rect = row.response.rect;
-                    let pointer_y = ui.ctx().pointer_interact_pos().map_or(rect.center().y, |p| p.y);
+                    let pointer_y = ui
+                        .ctx()
+                        .pointer_interact_pos()
+                        .map_or(rect.center().y, |p| p.y);
                     let above = pointer_y < rect.center().y;
-                    if row.response.dnd_hover_payload::<String>().is_some() {
-                        let y = if above { rect.top() - 2.0 } else { rect.bottom() + 2.0 };
-                        ui.painter().hline(rect.x_range(), y, egui::Stroke::new(2.0, ACCENT));
+                    let dragging_other = row
+                        .response
+                        .dnd_hover_payload::<String>()
+                        .is_some_and(|dragged| *dragged != m.id);
+                    if dragging_other {
+                        let y = if above { rect.top() + 1.5 } else { rect.bottom() - 1.5 };
+                        ui.painter()
+                            .hline(rect.x_range(), y, egui::Stroke::new(3.0, ACCENT));
                     }
                     if let Some(dragged) = row.response.dnd_release_payload::<String>() {
                         let from = mods.iter().position(|other| other.id == *dragged);
@@ -939,6 +1088,133 @@ impl FastloadApp {
         }
     }
 
+    // ---- Sidebar and Settings ---------------------------------------------
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let count = self.library.as_ref().map_or(0, |l| l.mods().len());
+        egui::Panel::left("nav")
+            .resizable(false)
+            .exact_size(170.0)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(style::SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(10, 14)),
+            )
+            .show(ui, |ui| {
+                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(34.0, 34.0)));
+                ui.add_space(14.0);
+                for (page, label, badge) in [
+                    (Page::Mods, "Mods", Some(count)),
+                    (Page::Settings, "Settings", None),
+                ] {
+                    if nav_item(ui, label, badge, self.page == page).clicked() {
+                        self.page = page;
+                    }
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    let (dot, text) = match &self.install {
+                        Some(_) => (OK_COLOR, "TF2 found"),
+                        None => (ERR_COLOR, "TF2 not found"),
+                    };
+                    let response = ui
+                        .horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.0, dot);
+                            ui.label(RichText::new(text).color(style::TEXT_WEAK).small());
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if response
+                        .on_hover_text("TF2 folder settings")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.page = Page::Settings;
+                    }
+                });
+            });
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Settings");
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            style::section(ui, "Team Fortress 2");
+            style::card(false, true).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add_enabled_ui(self.job.is_none(), |ui| self.tf2_bar(ui));
+                if let Some(install) = &self.install {
+                    ui.label(
+                        RichText::new(capitalize(&install.source.to_string()))
+                            .color(style::TEXT_WEAK)
+                            .small(),
+                    );
+                }
+            });
+
+            style::section(ui, "Mods from tf/custom");
+            style::card(false, true).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "Mods you add from tf/custom are copied into Fastload. When you apply, \
+                         the originals move into a backup so they don't load twice. HUDs, \
+                         configs and TF2's own files are left alone.",
+                    )
+                    .color(style::TEXT_WEAK),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let ready = self.install.is_some() && self.job.is_none();
+                    if ui.add_enabled(ready, egui::Button::new("Scan tf/custom")).clicked() {
+                        self.page = Page::Mods;
+                        self.scan_custom();
+                    }
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Restore originals…"))
+                        .on_hover_text("Put mods that Apply moved out of tf/custom back there")
+                        .clicked()
+                    {
+                        self.open_restore();
+                    }
+                });
+            });
+
+            if let Ok(library) = &self.library {
+                let root = library.root().to_path_buf();
+                style::section(ui, "Library");
+                style::card(false, true).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Where Fastload keeps your mods.").color(style::TEXT_WEAK),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(root.display().to_string()).monospace())
+                                .truncate(),
+                        );
+                    });
+                    if ui.button("Open library folder").clicked() {
+                        self.open_in_file_manager(&root);
+                    }
+                });
+            }
+
+            style::section(ui, "Setup");
+            style::card(false, true).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Find TF2 and import mods from tf/custom again.")
+                        .color(style::TEXT_WEAK),
+                );
+                if ui.button("Run setup again").clicked() {
+                    self.restart_setup();
+                }
+            });
+        });
+    }
+
     fn apply_bar(&mut self, ui: &mut egui::Ui) {
         let Ok(library) = &self.library else { return };
         let needs_build = library.needs_build();
@@ -952,38 +1228,41 @@ impl FastloadApp {
         }
 
         ui.horizontal(|ui| {
-            if let Some(job) = &self.job {
-                ui.spinner();
-                ui.label(&job.label);
-                return;
-            }
-            let can_apply = self.install.is_some();
-            let label = RichText::new("Apply to TF2").strong();
-            let button = egui::Button::new(if needs_build {
-                label.color(Color32::BLACK)
-            } else {
-                label
-            })
-            .fill(if needs_build {
-                ACCENT
-            } else {
-                ui.visuals().widgets.inactive.bg_fill
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(job) = &self.job {
+                    ui.label(RichText::new(&job.label).color(style::TEXT_WEAK));
+                    ui.spinner();
+                    return;
+                }
+                let can_apply = self.install.is_some();
+                let button = if needs_build {
+                    style::primary_button("Apply to TF2")
+                } else {
+                    egui::Button::new(RichText::new("Apply to TF2").strong())
+                        .min_size(egui::vec2(140.0, 32.0))
+                };
+                let response = ui
+                    .add_enabled(can_apply, button)
+                    .on_hover_text("Build the mods that are on into one VPK in tf/custom");
+                if response.clicked() {
+                    self.build(ui.ctx());
+                }
+                ui.add_space(6.0);
+                if self.install.is_none() {
+                    ui.label(RichText::new("Find TF2 first").color(style::TEXT_WEAK));
+                } else if needs_build {
+                    ui.label(RichText::new("Changes not applied yet").color(WARN_COLOR));
+                } else {
+                    ui.label(RichText::new(format!("Up to date · {on} on")).color(OK_COLOR));
+                }
+                // The status message fills the space on the left.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if let Some(status) = &self.status {
+                        let color = if status.is_error { ERR_COLOR } else { style::TEXT_WEAK };
+                        ui.add(egui::Label::new(RichText::new(&status.text).color(color)).wrap());
+                    }
+                });
             });
-            let response = ui
-                .add_enabled(can_apply, button)
-                .on_hover_text("Build the mods that are on into one VPK in tf/custom");
-            if response.clicked() {
-                self.build(ui.ctx());
-            }
-            if self.install.is_none() {
-                ui.label(RichText::new("Find TF2 first").weak());
-            } else if needs_build {
-                ui.label(
-                    RichText::new("You have changes that aren't in TF2 yet").color(WARN_COLOR),
-                );
-            } else {
-                ui.label(RichText::new(format!("TF2 is up to date ({on} on)")).color(OK_COLOR));
-            }
         });
         if self.casual_preloader {
             ui.label(
@@ -1044,39 +1323,43 @@ impl eframe::App for FastloadApp {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
         self.update_checks(&ctx);
+
+        if self.setup.is_some() {
+            self.setup_screen(ui);
+            return;
+        }
         self.handle_dropped_files(&ctx);
 
-        // The name and version are in the window's title bar.
-        egui::Panel::top("header").show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.add_enabled_ui(self.job.is_none(), |ui| self.tf2_bar(ui));
-            ui.add_space(6.0);
-        });
+        self.sidebar(ui);
+        egui::Panel::bottom("apply")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(style::SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ui, |ui| self.apply_bar(ui));
 
-        egui::Panel::bottom("apply").show(ui, |ui| {
-            ui.add_space(6.0);
-            if let Some(status) = &self.status {
-                let color = if status.is_error { ERR_COLOR } else { OK_COLOR };
-                ui.label(RichText::new(&status.text).color(color));
-                ui.add_space(4.0);
-            }
-            self.apply_bar(ui);
-            ui.add_space(6.0);
-        });
-
-        egui::CentralPanel::default().show(ui, |ui| match &self.library {
-            Ok(_) => {
-                self.mods_header(ui);
-                ui.add_space(4.0);
-                ui.add_enabled_ui(self.job.is_none(), |ui| self.mod_list(ui));
-            }
-            Err(e) => {
-                ui.heading("Mods");
-                ui.label(
-                    RichText::new(format!("Couldn't open the mod library: {e}")).color(ERR_COLOR),
-                );
-            }
-        });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(style::BG)
+                    .inner_margin(egui::Margin { left: 18, right: 18, top: 14, bottom: 8 }),
+            )
+            .show(ui, |ui| match (&self.library, self.page) {
+                (Err(e), _) => {
+                    ui.heading("Mods");
+                    ui.label(
+                        RichText::new(format!("Couldn't open the mod library: {e}")).color(ERR_COLOR),
+                    );
+                }
+                (Ok(_), Page::Mods) => {
+                    self.mods_toolbar(ui);
+                    ui.add_space(6.0);
+                    ui.add_enabled_ui(self.job.is_none(), |ui| self.mod_list(ui));
+                }
+                (Ok(_), Page::Settings) => self.settings_page(ui),
+            });
 
         self.particle_picker(&ctx);
         self.restore_dialog(&ctx);
@@ -1216,20 +1499,71 @@ fn time_ago(unix: u64) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
-/// The six-dot handle at the start of each mod row.
-fn drag_grip(ui: &mut egui::Ui) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(12.0, 22.0), egui::Sense::hover());
-    let color = if response.hovered() {
-        ui.visuals().strong_text_color()
+/// A sidebar page link, with an optional count on the right.
+fn nav_item(ui: &mut egui::Ui, label: &str, badge: Option<usize>, selected: bool) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+    let fill = if selected {
+        style::CARD_HOVER
+    } else if response.hovered() {
+        style::CARD
     } else {
-        ui.visuals().weak_text_color()
+        Color32::TRANSPARENT
     };
-    for row in 0..3 {
-        for col in 0..2 {
-            let center = rect.center() + egui::vec2(col as f32 * 5.0 - 2.5, row as f32 * 5.0 - 5.0);
-            ui.painter().circle_filled(center, 1.5, color);
-        }
+    ui.painter().rect_filled(rect, 6.0, fill);
+    if selected {
+        let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 8.0), egui::vec2(3.0, 18.0));
+        ui.painter().rect_filled(bar, 2.0, ACCENT);
     }
+    let color = if selected { style::TEXT } else { style::TEXT_WEAK };
+    ui.painter().text(
+        rect.left_center() + egui::vec2(14.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(14.5),
+        color,
+    );
+    if let Some(n) = badge {
+        ui.painter().text(
+            rect.right_center() - egui::vec2(10.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            n.to_string(),
+            egui::FontId::proportional(12.5),
+            style::TEXT_WEAK,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A load-order position, like "#1".
+fn order_badge(ui: &mut egui::Ui, position: usize) {
+    egui::Frame::new()
+        .fill(style::BG)
+        .stroke(egui::Stroke::new(1.0, style::BORDER))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(format!("#{position}")).color(style::TEXT_WEAK).small().strong());
+        })
+        .response
+        .on_hover_text("Load order: lower numbers win when mods change the same file");
+}
+
+/// A clickable summary chip in the toolbar.
+fn filter_chip(ui: &mut egui::Ui, text: &str, color: Color32, active: bool) -> egui::Response {
+    let fill = if active { color.gamma_multiply(0.3) } else { color.gamma_multiply(0.12) };
+    let button = egui::Button::new(RichText::new(text).color(color).strong())
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(if active { 0.9 } else { 0.5 })))
+        .corner_radius(6.0);
+    ui.add(button)
+}
+
+/// Whether a mod matches the search box (by name or label).
+fn matches_search(m: &mods::Mod, query: &str) -> bool {
+    query.is_empty()
+        || m.name.to_lowercase().contains(query)
+        || m.kinds.iter().any(|k| k.to_string().to_lowercase().contains(query))
 }
 
 fn display_name(path: &Path) -> String {

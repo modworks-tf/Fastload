@@ -12,9 +12,11 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(concat!("Fastload v", env!("CARGO_PKG_VERSION")))
-            .with_inner_size([760.0, 600.0])
-            .with_min_inner_size([560.0, 400.0])
+            .with_inner_size([900.0, 640.0])
+            .with_min_inner_size([680.0, 440.0])
             .with_icon(Arc::new(window_icon())),
+        // FASTLOAD_SETTINGS points the settings file elsewhere (handy for testing).
+        persistence_path: std::env::var_os("FASTLOAD_SETTINGS").map(Into::into),
         ..Default::default()
     };
     eframe::run_native(

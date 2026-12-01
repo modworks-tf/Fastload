@@ -1,0 +1,231 @@
+//! The first-run setup: find TF2, then offer to import the mods already in
+//! `tf/custom`.
+
+use eframe::egui::{self, RichText};
+
+use super::style::{self, TEXT_WEAK};
+use super::{ERR_COLOR, FastloadApp, OK_COLOR, Page, capitalize};
+use fastload::mods;
+
+#[derive(Default)]
+pub struct Setup {
+    step: Step,
+    /// What the tf/custom scan found, with each item's "import" switch.
+    /// `None` until the import step has scanned.
+    found: Option<Vec<(mods::Unmanaged, bool)>>,
+    scan_error: Option<String>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Step {
+    #[default]
+    Game,
+    Import,
+}
+
+impl FastloadApp {
+    /// Draws the setup screen. Returns once the user finishes or skips.
+    pub(super) fn setup_screen(&mut self, ui: &mut egui::Ui) {
+        let Some(setup) = &self.setup else { return };
+        let step_game = setup.step == Step::Game;
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(520.0);
+                ui.add_space(36.0);
+                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(72.0, 72.0)));
+                ui.add_space(10.0);
+                ui.label(RichText::new("Welcome to Fastload").size(26.0).strong());
+                ui.label(
+                    RichText::new(if step_game {
+                        "Step 1 of 2: find Team Fortress 2"
+                    } else {
+                        "Step 2 of 2: import your mods"
+                    })
+                    .color(TEXT_WEAK),
+                );
+                ui.add_space(18.0);
+            });
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(520.0);
+                if step_game {
+                    self.setup_game_step(ui);
+                } else {
+                    self.setup_import_step(ui);
+                }
+            });
+        });
+    }
+
+    fn setup_game_step(&mut self, ui: &mut egui::Ui) {
+        style::card(false, true).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match self.install.clone() {
+                Some(install) => {
+                    ui.label(
+                        RichText::new("Found Team Fortress 2")
+                            .color(OK_COLOR)
+                            .strong(),
+                    );
+                    ui.label(RichText::new(install.tf_dir.display().to_string()).monospace());
+                    ui.label(
+                        RichText::new(capitalize(&install.source.to_string()))
+                            .color(TEXT_WEAK)
+                            .small(),
+                    );
+                    ui.add_space(4.0);
+                    if ui.button("Use a different folder…").clicked() {
+                        self.choose_tf2_folder();
+                    }
+                }
+                None => {
+                    ui.label(
+                        RichText::new("Couldn't find Team Fortress 2")
+                            .color(ERR_COLOR)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Pick your Team Fortress 2 folder, or the tf folder inside it.",
+                        )
+                        .color(TEXT_WEAK),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Choose folder…").clicked() {
+                            self.choose_tf2_folder();
+                        }
+                        if ui.button("Search again").clicked() {
+                            self.detect_again();
+                        }
+                    });
+                }
+            }
+        });
+        ui.add_space(16.0);
+        let found = self.install.is_some();
+        if ui
+            .add_enabled(found, style::primary_button("Continue"))
+            .on_disabled_hover_text("Find TF2 first")
+            .clicked()
+            && let Some(setup) = &mut self.setup
+        {
+            setup.step = Step::Import;
+        }
+    }
+
+    fn setup_import_step(&mut self, ui: &mut egui::Ui) {
+        // Scan tf/custom the first time this step shows.
+        if let (Some(setup), Ok(library), Some(install)) =
+            (&mut self.setup, &self.library, &self.install)
+            && setup.found.is_none()
+        {
+            match mods::scan_custom(&install.tf_dir, library) {
+                Ok(found) => setup.found = Some(found.into_iter().map(|f| (f, true)).collect()),
+                Err(e) => {
+                    setup.scan_error = Some(format!("Couldn't look in tf/custom: {e:#}"));
+                    setup.found = Some(Vec::new());
+                }
+            }
+        }
+        let Some(setup) = &mut self.setup else { return };
+        let found = setup.found.get_or_insert_with(Vec::new);
+
+        let mut finish = None;
+        if found.is_empty() {
+            style::card(false, true).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("No mods to import").strong());
+                ui.label(
+                    RichText::new(
+                        "There's nothing in tf/custom that Fastload manages yet. You can add \
+                         mods any time by dropping them on the window.",
+                    )
+                    .color(TEXT_WEAK),
+                );
+                if let Some(error) = &setup.scan_error {
+                    ui.label(RichText::new(error).color(ERR_COLOR).small());
+                }
+            });
+            ui.add_space(16.0);
+            if ui.add(style::primary_button("Finish")).clicked() {
+                finish = Some(Vec::new());
+            }
+        } else {
+            ui.label(
+                RichText::new(format!(
+                    "Fastload found {} {} in tf/custom. Import them to manage them here?",
+                    found.len(),
+                    if found.len() == 1 { "mod" } else { "mods" }
+                ))
+                .color(style::TEXT),
+            );
+            ui.add_space(6.0);
+            style::card(false, true).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for (item, selected) in found.iter_mut() {
+                            ui.horizontal(|ui| {
+                                style::toggle(ui, selected);
+                                ui.label(RichText::new(&item.name).strong());
+                                ui.label(
+                                    RichText::new(if item.is_vpk { "VPK" } else { "folder" })
+                                        .color(TEXT_WEAK)
+                                        .small(),
+                                );
+                            });
+                        }
+                    });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Importing copies each mod into Fastload. When you apply, the originals \
+                     move out of tf/custom into a backup, so nothing loads twice. Settings > \
+                     Restore originals puts them back. HUDs and configs stay where they are.",
+                )
+                .color(TEXT_WEAK)
+                .small(),
+            );
+            ui.add_space(14.0);
+            let count = found.iter().filter(|(_, on)| *on).count();
+            ui.horizontal(|ui| {
+                let label = match count {
+                    0 => "Import".to_owned(),
+                    1 => "Import 1 mod".to_owned(),
+                    n => format!("Import {n} mods"),
+                };
+                if ui
+                    .add_enabled(count > 0, style::primary_button(&label))
+                    .clicked()
+                {
+                    finish = Some(
+                        found
+                            .iter()
+                            .filter(|(_, on)| *on)
+                            .map(|(item, _)| item.path.clone())
+                            .collect(),
+                    );
+                }
+                if ui.button("Skip for now").clicked() {
+                    finish = Some(Vec::new());
+                }
+            });
+        }
+
+        if let Some(paths) = finish {
+            self.setup = None;
+            self.settings.setup_done = true;
+            self.page = Page::Mods;
+            let ctx = ui.ctx().clone();
+            self.import(&ctx, paths);
+        }
+    }
+
+    /// Shows the setup screen again (from Settings).
+    pub(super) fn restart_setup(&mut self) {
+        self.setup = Some(Setup::default());
+    }
+}
