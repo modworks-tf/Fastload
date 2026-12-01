@@ -616,6 +616,7 @@ dependencies = [
  "eframe",
  "embed-resource",
  "keyvalues-parser",
+ "log",
  "md-5",
  "png",
  "rfd",

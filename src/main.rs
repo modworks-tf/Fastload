@@ -9,6 +9,7 @@ use eframe::egui;
 use fastload::logo;
 
 fn main() -> eframe::Result {
+    app::init_logging();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(concat!("Fastload v", env!("CARGO_PKG_VERSION")))

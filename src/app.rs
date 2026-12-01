@@ -1,5 +1,6 @@
 //! The Fastload window.
 
+mod logs;
 mod particle_picker;
 mod setup;
 mod style;
@@ -31,6 +32,8 @@ struct Settings {
     manual_tf_dir: Option<PathBuf>,
     /// Whether the first-run setup has been completed or skipped.
     setup_done: bool,
+    /// Shows the Logs tab and writes fastload.log.
+    developer_mode: bool,
 }
 
 /// Narrows the mod list to mods that need attention.
@@ -46,6 +49,7 @@ enum Page {
     Mods,
     Particles,
     Settings,
+    Logs,
 }
 
 struct Status {
@@ -55,15 +59,19 @@ struct Status {
 
 impl Status {
     fn ok(text: impl Into<String>) -> Option<Self> {
+        let text = text.into();
+        log::info!("{text}");
         Some(Self {
-            text: text.into(),
+            text,
             is_error: false,
         })
     }
 
     fn error(text: impl Into<String>) -> Option<Self> {
+        let text = text.into();
+        log::error!("{text}");
         Some(Self {
-            text: text.into(),
+            text,
             is_error: true,
         })
     }
@@ -71,7 +79,6 @@ impl Status {
 
 /// Slow work running on a background thread.
 enum JobResult {
-    Particles(anyhow::Result<mods::ParticlePreview>),
     Imported(Vec<(PathBuf, anyhow::Result<Vec<PreparedMod>>)>),
     /// The build, then the tf/custom originals moved out (if the build worked).
     Built(BuildPlan, anyhow::Result<BuildReport>, anyhow::Result<Vec<String>>),
@@ -83,6 +90,14 @@ type Action = Box<dyn FnOnce(&mut FastloadApp)>;
 struct Job {
     label: String,
     result: mpsc::Receiver<JobResult>,
+    started: std::time::Instant,
+}
+
+/// The Particles tab reading effects in the background. Kept apart from
+/// `Job` so it doesn't block or show on the Apply button.
+struct ParticleJob {
+    result: mpsc::Receiver<anyhow::Result<mods::ParticlePreview>>,
+    started: std::time::Instant,
 }
 
 pub struct FastloadApp {
@@ -93,6 +108,7 @@ pub struct FastloadApp {
     conflicts: Conflicts,
     material_warnings: Vec<String>,
     particle_view: Option<mods::ParticlePreview>,
+    particle_job: Option<ParticleJob>,
     job: Option<Job>,
     /// Paths dropped while a job was running; added when it finishes.
     queued_imports: Vec<PathBuf>,
@@ -120,6 +136,7 @@ pub struct FastloadApp {
     /// The Particles tab's view and search box.
     particle_mode: particle_picker::ParticleMode,
     particle_search: String,
+    log_view: logs::LogView,
     filter: Option<Filter>,
     logo: egui::TextureHandle,
     /// The first-run setup, while it's showing.
@@ -145,6 +162,11 @@ struct CheckResult {
     reports: anyhow::Result<HashMap<String, check::Report>>,
 }
 
+/// Starts collecting log lines for developer mode's Logs tab.
+pub fn init_logging() {
+    logs::init();
+}
+
 impl FastloadApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings: Settings = cc
@@ -166,6 +188,7 @@ impl FastloadApp {
             search: String::new(),
             particle_mode: Default::default(),
             particle_search: String::new(),
+            log_view: Default::default(),
             filter: None,
             logo,
             setup,
@@ -176,6 +199,7 @@ impl FastloadApp {
             library,
             conflicts: Conflicts::default(),
             particle_view: None,
+            particle_job: None,
             job: None,
             queued_imports: Vec::new(),
             confirm_remove: None,
@@ -188,9 +212,37 @@ impl FastloadApp {
             scan_results: None,
             casual_preloader: false,
         };
+        if app.settings.developer_mode {
+            app.set_log_file(true);
+        }
+        match &app.library {
+            Ok(library) => log::info!(
+                "library at {} with {} mods",
+                library.root().display(),
+                library.mods().len()
+            ),
+            Err(e) => log::error!("couldn't open the library: {e}"),
+        }
         app.find_install();
+        match &app.install {
+            Some(install) => log::info!("TF2 {}: {}", install.source, install.tf_dir.display()),
+            None => log::warn!("TF2 not found"),
+        }
         app.refresh_conflicts();
         app
+    }
+
+    /// Starts or stops writing fastload.log.
+    fn set_log_file(&mut self, on: bool) {
+        let path = match (&self.library, on) {
+            (Ok(library), true) => Some(logs::file_path(library.root())),
+            _ => None,
+        };
+        match logs::write_to(path.as_deref()) {
+            Ok(()) if on => log::info!("developer mode on"),
+            Ok(()) => {}
+            Err(e) => self.status = Status::error(format!("Couldn't write the log file: {e}")),
+        }
     }
 
     /// Uses the saved manual folder if it's still valid, otherwise detects.
@@ -280,6 +332,8 @@ impl FastloadApp {
         label: impl Into<String>,
         work: impl FnOnce() -> JobResult + Send + 'static,
     ) {
+        let label = label.into();
+        log::debug!("started: {label}");
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -287,8 +341,9 @@ impl FastloadApp {
             ctx.request_repaint();
         });
         self.job = Some(Job {
-            label: label.into(),
+            label,
             result: rx,
+            started: std::time::Instant::now(),
         });
     }
 
@@ -303,6 +358,9 @@ impl FastloadApp {
         let Ok(library) = &self.library else { return };
         self.particle_view = None;
         let root = library.root().to_path_buf();
+        for path in &paths {
+            log::info!("adding {}", path.display());
+        }
         let label = match paths.as_slice() {
             [one] => format!("Adding {}…", display_name(one)),
             many => format!("Adding {} items…", many.len()),
@@ -333,6 +391,14 @@ impl FastloadApp {
             .filter(|name| !mods::is_left_alone(name))
             .collect();
         let backup_dir = library.backup_dir();
+        log::info!(
+            "applying {} mods that are on to {}",
+            library.mods().iter().filter(|m| m.enabled).count(),
+            tf_dir.display()
+        );
+        if !origins.is_empty() {
+            log::debug!("originals to move out of tf/custom: {}", origins.join(", "));
+        }
         self.start_job(ctx, "Applying mods to TF2…", move || {
             let result = plan.run(&tf_dir);
             // The mods are in Fastload's VPK now, so their originals would
@@ -350,15 +416,10 @@ impl FastloadApp {
         let Ok(result) = job.result.try_recv() else {
             return;
         };
+        log::debug!("finished in {:.2?}: {}", job.started.elapsed(), job.label);
         self.job = None;
 
         match result {
-            JobResult::Particles(result) => match result {
-                Ok(view) => self.particle_view = Some(view),
-                Err(e) => {
-                    self.status = Status::error(format!("Couldn't read particle effects: {e:#}"))
-                }
-            },
             JobResult::Imported(results) => self.finish_import(results),
             JobResult::Built(plan, result, moved) => self.finish_build(&plan, result, moved),
         }
@@ -376,7 +437,12 @@ impl FastloadApp {
         let mut errors = Vec::new();
         for (path, result) in results {
             let prepared = match result {
-                Ok(prepared) => prepared,
+                Ok(prepared) => {
+                    for p in &prepared {
+                        log::debug!("{}: {} ({:?})", display_name(&path), p.name, p.kinds);
+                    }
+                    prepared
+                }
                 Err(e) => {
                     errors.push(format!("{}: {e:#}", display_name(&path)));
                     continue;
@@ -596,6 +662,14 @@ impl FastloadApp {
                 }
             }
             self.checks.checked = result.fingerprint;
+            let issues: usize = self.checks.reports.values().filter(|r| !r.is_clean()).count();
+            log::debug!(
+                "compatibility check done: {} mods, {issues} with issues",
+                self.checks.reports.len()
+            );
+            if let Some(error) = &self.checks.error {
+                log::error!("{error}");
+            }
         }
 
         let Some(fingerprint) = self.check_fingerprint() else { return };
@@ -610,6 +684,7 @@ impl FastloadApp {
 
         // Recorded now so the same state isn't checked twice.
         self.checks.checked = fingerprint.clone();
+        log::debug!("checking {} mods against TF2's files", mods.len());
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1158,16 +1233,22 @@ impl FastloadApp {
             )
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                for (page, label, badge) in [
+                let mut pages = vec![
                     (Page::Mods, "Mods", Some(count)),
                     (Page::Particles, "Particles", None),
                     (Page::Settings, "Settings", None),
-                ] {
+                ];
+                if self.settings.developer_mode {
+                    pages.push((Page::Logs, "Logs", None));
+                }
+                for (page, label, badge) in pages {
                     if nav_item(ui, label, badge, self.page == page).clicked() {
                         // Read the particle effects fresh each time the tab opens.
-                        if page == Page::Particles && self.page != page && self.job.is_none() {
-                            self.particle_view = None;
+                        if page == Page::Particles && self.page != page {
                             self.inspect_particles(ui.ctx());
+                        }
+                        if self.page != page {
+                            log::debug!("opened {label}");
                         }
                         self.page = page;
                     }
@@ -1252,6 +1333,31 @@ impl FastloadApp {
                 if ui.button("Run setup again").clicked() {
                     self.restart_setup();
                 }
+            });
+
+            style::section(ui, "Developer");
+            style::card(false, true).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let mut on = self.settings.developer_mode;
+                    if style::toggle(ui, &mut on).changed() {
+                        self.settings.developer_mode = on;
+                        self.set_log_file(on);
+                        if on {
+                            self.page = Page::Logs;
+                        } else {
+                            log::info!("developer mode off");
+                        }
+                    }
+                    ui.label("Developer mode");
+                });
+                ui.label(
+                    RichText::new(
+                        "Adds a Logs tab that shows what Fastload is doing, and writes the same \
+                         lines to fastload.log next to your library.",
+                    )
+                    .color(style::TEXT_WEAK),
+                );
             });
         });
     }
@@ -1356,11 +1462,16 @@ impl eframe::App for FastloadApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
+        self.poll_particles();
         self.update_checks(&ctx);
         // See every couple of seconds whether TF2 is running.
         const TF2_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
         if self.tf2_checked.is_none_or(|t| t.elapsed() >= TF2_CHECK_EVERY) {
-            self.tf2_running = tf2::is_running();
+            let running = tf2::is_running();
+            if running != self.tf2_running {
+                log::info!("TF2 {}", if running { "started" } else { "closed" });
+            }
+            self.tf2_running = running;
             self.tf2_checked = Some(std::time::Instant::now());
         }
         ctx.request_repaint_after(TF2_CHECK_EVERY);
@@ -1380,6 +1491,7 @@ impl eframe::App for FastloadApp {
                     .inner_margin(egui::Margin { left: 18, right: 18, top: 14, bottom: 8 }),
             )
             .show(ui, |ui| match (&self.library, self.page) {
+                (_, Page::Logs) => self.logs_page(ui),
                 (Err(e), _) => {
                     ui.heading("Mods");
                     ui.label(

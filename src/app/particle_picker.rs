@@ -127,9 +127,40 @@ impl FastloadApp {
         };
         let plan = library.build_plan();
         let tf = install.tf_dir.clone();
-        self.start_job(ctx, "Reading particle effects…", move || {
-            JobResult::Particles(plan.particle_preview(&tf))
+        log::debug!("reading particle effects");
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(plan.particle_preview(&tf));
+            ctx.request_repaint();
         });
+        // Replaces any read still running; its result is dropped.
+        self.particle_job = Some(ParticleJob {
+            result: rx,
+            started: std::time::Instant::now(),
+        });
+    }
+
+    /// Collects the particle effects once they've been read.
+    pub(super) fn poll_particles(&mut self) {
+        let Some(job) = &self.particle_job else {
+            return;
+        };
+        let Ok(result) = job.result.try_recv() else {
+            return;
+        };
+        let elapsed = job.started.elapsed();
+        self.particle_job = None;
+        match result {
+            Ok(view) => {
+                log::debug!(
+                    "read particle effects in {elapsed:.2?}: {} mods with particles",
+                    view.packs.len()
+                );
+                self.particle_view = Some(view);
+            }
+            Err(e) => self.status = Status::error(format!("Couldn't read particle effects: {e:#}")),
+        }
     }
 
     /// The Particles tab.
@@ -143,7 +174,7 @@ impl FastloadApp {
                     .desired_width(200.0),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ready = self.job.is_none() && self.install.is_some();
+                let ready = self.particle_job.is_none() && self.install.is_some();
                 if ui
                     .add_enabled(ready, egui::Button::new("Refresh"))
                     .clicked()
@@ -198,7 +229,7 @@ impl FastloadApp {
                     .iter()
                     .any(|m| m.enabled && m.kinds.contains(&Kind::Particles))
             });
-            let text = if self.job.is_some() {
+            let text = if self.particle_job.is_some() {
                 "Reading particle effects…"
             } else if !has_particles {
                 "Turn on a mod with particle effects to choose its effects here."
