@@ -167,7 +167,7 @@ impl<'a> ParticleInputs<'a> {
                 if changed && let Some(out) = writer.as_deref_mut() {
                     out.add_bytes(&path, base.write(&winners)?)?;
                     if let Some(preload) = preload.as_deref_mut() {
-                        preload.add_collection(&path, &winners, stock.as_ref(), tf, &archive, out)?;
+                        preload.add_collection(&path, &winners, stock.as_ref())?;
                     }
                 }
                 Ok(())

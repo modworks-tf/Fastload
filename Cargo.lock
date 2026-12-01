@@ -615,6 +615,7 @@ dependencies = [
  "crc32fast",
  "eframe",
  "embed-resource",
+ "keyvalues-parser",
  "md-5",
  "png",
  "rfd",

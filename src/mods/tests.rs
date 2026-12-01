@@ -337,7 +337,6 @@ fn builds_turned_on_mods_into_one_vpk() {
             files: 3,
             overridden: 1,
             bytes: 14,
-            preload_manifests: 0,
             missing_materials: vec![],
             removed: false
         }

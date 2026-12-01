@@ -33,4 +33,6 @@ Cueki adds grouped and detailed particle choices, profiles, mod metadata editing
 
 Milestones 1 and 2 are implemented for binary DMX v2 collections. The Apply workflow compares named effects with stock, resolves shared child systems and writes the merged PCF to the output VPK. The picker saves per-pack choices, shows the winning mod, identifies child references, and lists the other files a mixed pack contributes. Omitted stock effects are preserved unless the user selects their removal.
 
-The Windows integration checks round-tripped all 135 PCFs in the tested TF2 installation. Valve's DMX converter read a merged stock explosion collection containing both edits and all 66 original effect names. Visual confirmation in a local TF2 map remains pending.
+The Windows integration checks round-tripped all 135 PCFs in the tested TF2 installation. Valve's DMX converter read a merged stock explosion collection containing both edits and all 66 original effect names. The rocket and sticky packs also rendered successfully in the user's local test after the private child-system fix.
+
+The intended player workflow is to apply a selection once, launch TF2 normally and queue from the main menu. Fastload packages models and animations and registers merged particle collections in the standard particle manifest. A fresh launch with no map input and an in-game check of each asset type in Casual remain the acceptance test.

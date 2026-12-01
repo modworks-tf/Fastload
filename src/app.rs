@@ -70,7 +70,6 @@ pub struct FastloadApp {
     status: Option<Status>,
     library: Result<Library, String>,
     conflicts: Conflicts,
-    preload_input: String,
     material_warnings: Vec<String>,
     particle_view: Option<mods::ParticlePreview>,
     job: Option<Job>,
@@ -112,9 +111,7 @@ impl FastloadApp {
         let library = Library::default_dir()
             .ok_or_else(|| "can't find your app data folder".to_owned())
             .and_then(|dir| Library::open(dir).map_err(|e| format!("{e:#}")));
-        let preload_input = library.as_ref().map(|l| l.preload_maps().join(", ")).unwrap_or_default();
         let mut app = Self {
-            preload_input,
             material_warnings: Vec::new(),
             settings,
             install: None,
@@ -265,10 +262,6 @@ impl FastloadApp {
         let (Ok(library), Some(install)) = (&mut self.library, &self.install) else {
             return;
         };
-        if let Err(e) = library.set_preload_maps(&self.preload_input) {
-            self.status = Status::error(format!("{e:#}"));
-            return;
-        }
         self.material_warnings.clear();
         let plan = library.build_plan();
         let tf_dir = install.tf_dir.clone();
@@ -441,14 +434,9 @@ impl FastloadApp {
         self.status = if report.removed {
             Status::ok("No custom files to apply. Fastload's VPK was removed from TF2.")
         } else {
-            let preload = match report.preload_manifests {
-                0 => String::new(),
-                1 => " Preload manifest built for 1 map.".into(),
-                n => format!(" Preload manifests built for {n} maps."),
-            };
             self.material_warnings = report.missing_materials;
             Status::ok(format!(
-                "Applied {} {} ({} files, {}).{preload} Restart TF2 if it's running.",
+                "Applied {} {} ({} files, {}). Launch TF2 normally to load your mods.",
                 report.mods,
                 if report.mods == 1 { "mod" } else { "mods" },
                 report.files,
@@ -767,18 +755,8 @@ impl FastloadApp {
 
     fn apply_bar(&mut self, ui: &mut egui::Ui) {
         let Ok(library) = &self.library else { return };
-        let parsed = mods::parse_preload_maps(&self.preload_input);
-        let needs_build = library.needs_build() || parsed.as_deref().ok() != Some(library.preload_maps());
+        let needs_build = library.needs_build();
         let on = library.mods().iter().filter(|m| m.enabled).count();
-        ui.add_enabled_ui(self.job.is_none(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Local preload maps");
-                ui.add(egui::TextEdit::singleline(&mut self.preload_input)
-                    .hint_text("e.g. cp_badlands, cp_granary"))
-                    .on_hover_text("Load enabled particle collections at map start. Leave blank to turn off.");
-            });
-        });
-        if let Err(e) = &parsed { ui.colored_label(ERR_COLOR, e.to_string()); }
         if !self.material_warnings.is_empty() {
             ui.collapsing(format!("{} unresolved particle material references", self.material_warnings.len()), |ui| {
                 egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
@@ -793,7 +771,7 @@ impl FastloadApp {
                 ui.label(&job.label);
                 return;
             }
-            let can_apply = self.install.is_some() && parsed.is_ok();
+            let can_apply = self.install.is_some();
             let label = RichText::new("Apply to TF2").strong();
             let button = egui::Button::new(if needs_build {
                 label.color(Color32::BLACK)

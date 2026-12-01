@@ -24,11 +24,11 @@ Early. What works today:
 
 Fastload merges binary DMX v2 particle collections at the same path under `particles/`. Missing stock effects are kept by default. Use **Remove omitted stock effects** for deliberate deletions. Apply reports unresolved child references and unsupported files before replacing the installed VPK. Rendering in TF2 and Casual compatibility are separate from file-format checks.
 
-### Preload particles on local maps
+### Launching TF2 with your mods
 
-Enter the map names in **Local preload maps**, for example `cp_badlands, cp_granary`, then click **Apply to TF2**. Fastload packs a per-map particle manifest alongside the merged PCFs. TF2 reads the manifest when that map starts. An entry preloads the whole PCF, including stock effects retained in the merge. Clearing the field and applying again removes the generated manifests.
+Click **Apply to TF2** after changing your selection, then launch TF2 normally from Steam. You can close Fastload after applying. There is no map to enter or console command to run. If you previously configured local preload maps, click **Apply to TF2** once to replace the old package.
 
-The Apply result reports the number of map manifests and any direct VMT references it could not find in the build, TF2's miscellaneous stock VPK, or loose TF2 files. Other mounted content can also supply a material. For testing, use local maps that allow your mods. Valve Casual support is a separate milestone.
+TF2 mounts the generated VPK through its normal custom-content system. Apply registers selected particle collections missing from the active build's particle manifest and keeps existing entries and their loading flags. Models and animations are packaged at their original game paths. TF2 controls when each asset loads. A server's content rules determine which replacements appear in a match.
 
 ## Building
 

@@ -3,6 +3,8 @@ use crate::mods::{Library, OUTPUT_NAME, prepare_import};
 use crate::vpk::{VpkReader, VpkWriter};
 use std::{fs, path::Path};
 
+const MANIFEST: &str = "particles/particles_manifest.txt";
+const STOCK_MANIFEST: &[u8] = br#"particles_manifest { file "!particles/stock.pcf" }"#;
 const PATH: &str = "particles/pack.pcf";
 
 fn node(kind: &str, name: &str, id: u8) -> Node {
@@ -92,6 +94,7 @@ fn apply_merges_selected_edits_against_stock_and_preserves_shared_children() {
     let tf = dir.path().join("tf");
     fs::create_dir(&tf).unwrap();
     let mut stock = VpkWriter::new();
+    stock.add_bytes(MANIFEST, STOCK_MANIFEST).unwrap();
     stock
         .add_bytes(PATH, fixture([1, 2, 3, 4], false, false))
         .unwrap();
@@ -169,6 +172,129 @@ fn missing_selected_child_is_an_actionable_error() {
 }
 
 #[test]
+fn apply_registers_particles_without_map_setup_and_upgrades_old_installs() {
+    let temp = tempfile::tempdir().unwrap();
+    let tf = temp.path().join("tf");
+    fs::create_dir(&tf).unwrap();
+    let mut stock = VpkWriter::new();
+    stock.add_bytes(MANIFEST, STOCK_MANIFEST).unwrap();
+    stock
+        .add_bytes(PATH, fixture([1, 2, 3, 4], false, false))
+        .unwrap();
+    stock
+        .write_split(tf.join("tf2_misc_dir.vpk"), 1024)
+        .unwrap();
+    // Shared game assets can come from a different stock VPK.
+    let mut other = VpkWriter::new();
+    other
+        .add_bytes("materials/particle/common.vmt", b"stock")
+        .unwrap();
+    other.write_split(tf.join("other_dir.vpk"), 1024).unwrap();
+
+    let (_, mut nodes) = binary::decode(&fixture([7, 2, 3, 4], false, false)).unwrap();
+    nodes[1].attrs.insert(
+        "material".into(),
+        (5, Value::Bytes(b"particle/common\0".to_vec())),
+    );
+    nodes[3].attrs.insert(
+        "material".into(),
+        (5, Value::Bytes(b"particle/missing\0".to_vec())),
+    );
+    let mut lib = Library::open(temp.path().join("library")).unwrap();
+    add_pack(
+        &mut lib,
+        temp.path(),
+        "Pack",
+        &binary::encode(1, &nodes).unwrap(),
+    );
+    // Simulate an installation from the old map-specific build.
+    let settings = lib.root().join("library.json");
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    old["preload_maps"] = serde_json::json!(["cp_badlands"]);
+    old["last_build"] = "pack@1|maps:cp_badlands".into();
+    fs::write(&settings, serde_json::to_vec(&old).unwrap()).unwrap();
+    let mut lib = Library::open(lib.root()).unwrap();
+    assert!(lib.needs_build());
+    let output = tf.join("custom").join(OUTPUT_NAME);
+    fs::create_dir(tf.join("custom")).unwrap();
+    let old_path = "maps/cp_badlands_particles.txt";
+    let mut legacy = VpkWriter::new();
+    legacy.add_bytes(old_path, b"old").unwrap();
+    legacy.write_split(&output, 1024).unwrap();
+
+    let plan = lib.build_plan();
+    let report = plan.run(&tf).unwrap();
+    lib.mark_built(&plan).unwrap();
+    assert_eq!(
+        report.missing_materials,
+        ["child: materials/particle/missing.vmt"]
+    );
+    let reader = VpkReader::open(&output).unwrap();
+    assert!(!reader.contains(old_path));
+    let before = reader.read(MANIFEST).unwrap();
+    let text = std::str::from_utf8(&before).unwrap();
+    let doc = keyvalues_parser::parse(text).unwrap();
+    let files = &doc.value.get_obj().unwrap()["file"];
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].get_str(), Some("!particles/stock.pcf"));
+    assert_eq!(files[1].get_str(), Some(PATH));
+    drop(reader);
+
+    let supplied = lib.mod_dir("pack").join(MANIFEST);
+    fs::write(&supplied, b"bad manifest").unwrap();
+    assert!(lib.build_plan().run(&tf).is_err());
+    assert_eq!(
+        VpkReader::open(&output).unwrap().read(MANIFEST).unwrap(),
+        before
+    );
+    let complete = br#"particles_manifest { file "!PARTICLES/pack.pcf" }"#;
+    fs::write(&supplied, complete).unwrap();
+    lib.build_plan().run(&tf).unwrap();
+    assert_eq!(
+        VpkReader::open(&output).unwrap().read(MANIFEST).unwrap(),
+        complete
+    );
+    fs::remove_file(supplied).unwrap();
+    // An independently installed mod's manifest also precedes stock.
+    let other_mod = tf.join("custom/z_other.vpk");
+    let mut external = VpkWriter::new();
+    external
+        .add_bytes(
+            MANIFEST,
+            br#"particles_manifest { file "particles/external.pcf" }"#,
+        )
+        .unwrap();
+    external.write_single(&other_mod).unwrap();
+    lib.build_plan().run(&tf).unwrap();
+    let shared = VpkReader::open(&output).unwrap().read(MANIFEST).unwrap();
+    let text = std::str::from_utf8(&shared).unwrap();
+    assert!(text.contains("particles/external.pcf") && text.contains(PATH));
+    fs::rename(other_mod, tf.join("custom/000_first.vpk")).unwrap();
+    assert!(
+        lib.build_plan()
+            .run(&tf)
+            .unwrap_err()
+            .to_string()
+            .contains("000_first.vpk")
+    );
+    assert_eq!(
+        VpkReader::open(&output).unwrap().read(MANIFEST).unwrap(),
+        shared
+    );
+
+    for name in ["trail", "child"] {
+        lib.select_particle("pack", PATH, name, false, false)
+            .unwrap();
+    }
+    let report = lib.build_plan().run(&tf).unwrap();
+    assert!(!VpkReader::open(&output).unwrap().contains(MANIFEST));
+    assert!(report.missing_materials.is_empty());
+    let reader = VpkReader::open(output).unwrap();
+    assert!(!reader.contains(PATH));
+    assert!(reader.contains("materials/shared.vmt"));
+}
+
+#[test]
 #[ignore = "requires installed TF2 stock VPKs"]
 fn installed_collections_survive_round_trip() {
     let tf = crate::tf2::detect().expect("TF2 install").tf_dir;
@@ -197,7 +323,9 @@ fn new_collection_can_be_deselected_without_dropping_its_materials() {
     let dir = tempfile::tempdir().unwrap();
     let tf = dir.path().join("tf");
     fs::create_dir(&tf).unwrap();
-    VpkWriter::new()
+    let mut stock = VpkWriter::new();
+    stock.add_bytes(MANIFEST, STOCK_MANIFEST).unwrap();
+    stock
         .write_split(tf.join("tf2_misc_dir.vpk"), 1024)
         .unwrap();
     let mut lib = Library::open(dir.path().join("library")).unwrap();
@@ -237,6 +365,9 @@ fn valve_reads_merged_real_explosion_effects() {
     let fake = temp.path().join("tf");
     fs::create_dir(&fake).unwrap();
     let mut writer = VpkWriter::new();
+    writer
+        .add_bytes(MANIFEST, archive.read(MANIFEST).unwrap())
+        .unwrap();
     writer.add_bytes(PATH, stock.clone()).unwrap();
     writer
         .write_split(fake.join("tf2_misc_dir.vpk"), 1024 * 1024)

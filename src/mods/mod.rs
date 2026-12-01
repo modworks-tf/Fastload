@@ -17,7 +17,6 @@ mod build;
 mod import;
 mod particles;
 mod preload;
-pub use preload::parse_preload_maps;
 use particles::Layer;
 pub use particles::{EffectChoices, EffectOption, ParticlePreview, Selections};
 
@@ -112,7 +111,6 @@ struct LibraryFile {
     mods: Vec<Mod>,
     /// Fingerprint of the mods the last successful build contained.
     last_build: Option<String>,
-    preload_maps: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -120,7 +118,6 @@ pub struct Library {
     root: PathBuf,
     mods: Vec<Mod>,
     last_build: Option<String>,
-    preload_maps: Vec<String>,
 }
 
 impl Library {
@@ -167,7 +164,6 @@ impl Library {
             root,
             mods: saved.mods,
             last_build: saved.last_build,
-            preload_maps: parse_preload_maps(&saved.preload_maps.join(","))?,
         };
         // Drop entries whose files were deleted by hand.
         let before = library.mods.len();
@@ -210,7 +206,6 @@ impl Library {
             version: LIBRARY_VERSION,
             mods: self.mods.clone(),
             last_build: self.last_build.clone(),
-            preload_maps: self.preload_maps.clone(),
         };
         let json = serde_json::to_vec_pretty(&file)?;
         let path = self.root.join(LIBRARY_FILE);
@@ -356,29 +351,14 @@ impl Library {
     }
 
     /// Identifies the turned-on mods and their versions, in order.
-    pub fn preload_maps(&self) -> &[String] {
-        &self.preload_maps
-    }
-
-    pub fn set_preload_maps(&mut self, maps: &str) -> Result<()> {
-        let maps = parse_preload_maps(maps)?;
-        if maps == self.preload_maps { return Ok(()); }
-        let old = std::mem::replace(&mut self.preload_maps, maps);
-        if let Err(e) = self.save() {
-            self.preload_maps = old;
-            return Err(e);
-        }
-        Ok(())
-    }
-
     fn fingerprint(&self) -> String {
-        let mut value = self.mods
+        self.mods
             .iter()
             .filter(|m| m.enabled)
             .map(|m| {
                 if m.kinds.contains(&Kind::Particles) || !m.particles.is_empty() {
                     format!(
-                        "{}@{}:pcf1:{}",
+                        "{}@{}:pcf2:{}",
                         m.id,
                         m.updated,
                         serde_json::to_string(&m.particles).expect("string keys")
@@ -388,9 +368,7 @@ impl Library {
                 }
             })
             .collect::<Vec<_>>()
-            .join("|");
-        if !self.preload_maps.is_empty() { value.push_str("|maps:"); value.push_str(&self.preload_maps.join(",")); }
-        value
+            .join("|")
     }
 
     /// True when the mods in TF2 don't match the library: something was
@@ -419,7 +397,6 @@ impl Library {
                 })
                 .collect(),
             self.fingerprint(),
-            self.preload_maps.clone(),
         )
     }
 

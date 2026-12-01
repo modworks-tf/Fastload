@@ -83,7 +83,6 @@ pub struct BuildPlan {
     /// (mod name, its folder), highest priority first.
     layers: Vec<Layer>,
     pub(super) fingerprint: String,
-    preload_maps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,16 +96,14 @@ pub struct BuildReport {
     pub bytes: u64,
     /// Nothing was turned on, so the old VPK (if any) was removed.
     pub removed: bool,
-    pub preload_manifests: usize,
     pub missing_materials: Vec<String>,
 }
 
 impl BuildPlan {
-    pub(super) fn new(layers: Vec<Layer>, fingerprint: String, preload_maps: Vec<String>) -> Self {
+    pub(super) fn new(layers: Vec<Layer>, fingerprint: String) -> Self {
         Self {
             layers,
             fingerprint,
-            preload_maps,
         }
     }
 
@@ -156,11 +153,15 @@ impl BuildPlan {
         let mut overridden = 0;
         let mut bytes = 0;
         let mut particles = ParticleInputs::new();
+        let mut manifest_source = None;
         for layer in self.layers.iter().rev() {
             for (rel, path) in
                 walk_files(&layer.dir).with_context(|| format!("can't read {}", layer.name))?
             {
                 bytes += fs::metadata(&path)?.len();
+                if rel == super::preload::MANIFEST {
+                    manifest_source = Some(path.clone());
+                }
                 if particles::is_collection(&rel) {
                     particles.push(rel, layer, path);
                 } else if writer.add_file(&rel, path)? {
@@ -170,9 +171,8 @@ impl BuildPlan {
         }
 
         let mut preload = super::preload::Preload::default();
-        let requested = !self.preload_maps.is_empty();
-        particles.process(tf_dir, Some(&mut writer), None, requested.then_some(&mut preload))?;
-        let preload_manifests = preload.add_manifests(tf_dir, &self.preload_maps, &mut writer)?;
+        particles.process(tf_dir, Some(&mut writer), None, Some(&mut preload))?;
+        let missing_materials = preload.finish(tf_dir, manifest_source.as_deref(), &mut writer)?;
         let removed = if writer.is_empty() {
             vpk::remove_split(&output)?;
             true
@@ -194,8 +194,7 @@ impl BuildPlan {
             overridden,
             bytes,
             removed,
-            preload_manifests,
-            missing_materials: preload.missing_materials.into_iter().collect(),
+            missing_materials,
         })
     }
 }
