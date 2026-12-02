@@ -13,6 +13,7 @@
 //! Load order: the first mod in the list has the highest priority. When two
 //! turned-on mods contain the same file, the one higher in the list wins.
 
+mod autoload;
 mod build;
 pub mod gameinfo;
 mod import;
@@ -21,12 +22,14 @@ mod preload;
 mod quickprecache;
 mod originals;
 mod scan;
+mod vgui;
 use particles::Layer;
 pub use particles::{EffectChoices, EffectOption, ParticlePreview, Selections};
 
 #[cfg(test)]
 mod tests;
 
+pub use autoload::LAUNCH_OPTION as PRELOAD_LAUNCH_OPTION;
 pub use build::{
     BuildPlan, BuildReport, Conflicts, ModConflicts, OUTPUT_NAME, casual_preloader_installed,
 };

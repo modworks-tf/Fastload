@@ -101,6 +101,8 @@ pub struct BuildReport {
     pub gameinfo_patched: bool,
     /// Custom models listed in the QuickPrecache include chain.
     pub precached_models: usize,
+    /// Materials referenced from the main-menu VGUI preload panel.
+    pub vgui_materials: usize,
 }
 
 impl BuildPlan {
@@ -155,6 +157,7 @@ impl BuildPlan {
         let mut particles = ParticleInputs::new();
         let mut manifest_source = None;
         let mut model_paths = Vec::new();
+        let mut material_keys = std::collections::BTreeSet::new();
         for layer in self.layers.iter().rev() {
             for (rel, path) in
                 walk_files(&layer.dir).with_context(|| format!("can't read {}", layer.name))?
@@ -171,7 +174,10 @@ impl BuildPlan {
                     overridden += 1;
                 }
                 if super::quickprecache::wants(&rel) {
-                    model_paths.push(rel);
+                    model_paths.push(rel.clone());
+                }
+                if let Some(key) = super::vgui::material_key(&rel) {
+                    material_keys.insert(key);
                 }
             }
         }
@@ -183,6 +189,15 @@ impl BuildPlan {
         // Casual: chain map-prop models so they stay loaded on Valve servers.
         let models = super::quickprecache::collect(model_paths.iter().map(String::as_str));
         let precache = super::quickprecache::add_to_vpk(&mut writer, &models)?;
+
+        // Casual: off-screen HUD ImagePanels keep materials in memory.
+        let vgui_materials = super::vgui::add_to_vpk(&mut writer, &material_keys)?;
+
+        // Casual: cfg that runs `map itemtest` then disconnect on launch.
+        // User still needs Steam launch option +exec fastload_preload.cfg once.
+        if !self.layers.is_empty() {
+            super::autoload::add_to_vpk(&mut writer)?;
+        }
 
         let removed = if writer.is_empty() {
             vpk::remove_split(&output)?;
@@ -217,6 +232,7 @@ impl BuildPlan {
             missing_materials,
             gameinfo_patched,
             precached_models: precache.models,
+            vgui_materials,
         })
     }
 }

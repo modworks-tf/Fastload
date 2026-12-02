@@ -638,7 +638,16 @@ impl FastloadApp {
                     report.precached_models
                 ));
             }
-            msg.push_str(" Launch TF2, load an offline map once, then join casual.");
+            if report.vgui_materials > 0 {
+                msg.push_str(&format!(
+                    " {} materials on the menu preload.",
+                    report.vgui_materials
+                ));
+            }
+            msg.push_str(&format!(
+                " Add Steam launch option {} so TF2 preloads offline automatically, then join casual.",
+                mods::PRELOAD_LAUNCH_OPTION
+            ));
             Status::ok(msg)
         };
         match moved {
@@ -1336,24 +1345,41 @@ impl FastloadApp {
                 });
             });
 
-            style::section(ui, "Casual (gameinfo.txt)");
+            style::section(ui, "Casual");
             style::card(false, true).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(
-                        "Apply patches tf/gameinfo.txt so custom assets can stay loaded on \
-                         Valve casual servers. A backup is kept so you can undo it.",
+                        "Apply patches gameinfo.txt, chains models, and preloads materials on the \
+                         main menu so custom assets can stay loaded on Valve casual servers.",
                     )
                     .color(style::TEXT_WEAK),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Steam launch option (once):  {}",
+                        mods::PRELOAD_LAUNCH_OPTION
+                    ))
+                    .monospace()
+                    .color(style::TEXT_WEAK)
+                    .small(),
+                );
+                ui.label(
+                    RichText::new(
+                        "That runs map itemtest then disconnect at launch so you don't preload by hand.",
+                    )
+                    .color(style::TEXT_WEAK)
+                    .small(),
                 );
                 ui.add_space(4.0);
                 let ready = self.install.is_some() && self.job.is_none();
                 let status_text = match self.install.as_ref() {
                     Some(install) => match mods::gameinfo::state(&install.tf_dir) {
-                        Ok(mods::GameinfoState::Patched) => "Patched for casual",
-                        Ok(mods::GameinfoState::Stock) => "Stock (not patched yet)",
-                        Ok(mods::GameinfoState::Unknown) => "Changed by something else",
-                        Err(_) => "Can't read gameinfo.txt",
+                        Ok(mods::GameinfoState::Patched) => "gameinfo.txt: patched for casual",
+                        Ok(mods::GameinfoState::Stock) => "gameinfo.txt: stock (not patched yet)",
+                        Ok(mods::GameinfoState::Unknown) => "gameinfo.txt: changed by something else",
+                        Err(_) => "gameinfo.txt: can't read",
                     },
                     None => "No TF2 folder",
                 };

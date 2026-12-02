@@ -330,19 +330,16 @@ fn builds_turned_on_mods_into_one_vpk() {
     let plan = library.build_plan();
     let report = plan.run(&tf).unwrap();
     library.mark_built(&plan).unwrap();
-    assert_eq!(
-        report,
-        BuildReport {
-            mods: 2,
-            files: 3,
-            overridden: 1,
-            bytes: 14,
-            missing_materials: vec![],
-            removed: false,
-            gameinfo_patched: true,
-            precached_models: 0,
-        }
-    );
+    assert_eq!(report.mods, 2);
+    assert_eq!(report.overridden, 1);
+    assert_eq!(report.bytes, 14);
+    assert!(report.missing_materials.is_empty());
+    assert!(!report.removed);
+    assert!(report.gameinfo_patched);
+    assert_eq!(report.precached_models, 0);
+    // shared.vmt → VGUI preload resources + auto-preload cfg on top of mod files.
+    assert!(report.vgui_materials >= 1);
+    assert!(report.files > 3);
     assert!(!library.needs_build());
 
     let vpk = VpkReader::open(tf.join("custom").join(OUTPUT_NAME)).unwrap();
