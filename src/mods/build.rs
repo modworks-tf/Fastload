@@ -217,14 +217,21 @@ impl BuildPlan {
         let (_mats_copied, _mdls) = super::relocate::apply(&mut writer, &staged)?;
 
         // Casual: sounds under sound/misc/… + script path rewrite.
-        let _sounds = super::sound_bypass::apply(&mut writer, &staged)?;
+        // Passes tf_dir so sound-only packs can pull and rewrite stock scripts.
+        let _sounds = super::sound_bypass::apply(&mut writer, &staged, Some(tf_dir))?;
 
         // Casual: chain map-prop models (VPK + loose tf/models/precache*.mdl).
         let models = super::quickprecache::collect(model_paths.iter().map(String::as_str));
         let precache = super::quickprecache::install(tf_dir, &mut writer, &models)?;
 
-        // Casual: off-screen HUD ImagePanels keep materials in memory.
-        let vgui_materials = super::vgui::add_to_vpk(&mut writer, &material_keys)?;
+        // Casual: off-screen HUD ImagePanels keep materials in memory. Skipped
+        // when nothing is on: the stock skybox/war-paint panels would otherwise
+        // keep the VPK (and the gameinfo patch) around with no mods enabled.
+        let vgui_materials = if self.layers.is_empty() {
+            0
+        } else {
+            super::vgui::add_to_vpk(&mut writer, &material_keys)?
+        };
 
         // Casual: one-line cfg inside the Apply VPK only.
         // User still needs Steam launch option +exec fastload_preload.cfg once.

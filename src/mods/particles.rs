@@ -83,6 +83,9 @@ impl<'a> ParticleInputs<'a> {
         if self.groups.is_empty() {
             return Ok(());
         }
+        // Match collections by exact filename against stock (cueki style), map
+        // every effect back onto the stock collection, and compact so only
+        // changed systems are written.
         let archive =
             VpkReader::open(tf.join("tf2_misc_dir.vpk")).context("reading stock TF2 particles")?;
         for (path, group) in self.groups {
@@ -93,6 +96,8 @@ impl<'a> ParticleInputs<'a> {
                             .context("stock collection")?,
                     )
                 } else {
+                    // No exact stock file — still process the mod PCF, but we
+                    // cannot compact against a parent collection.
                     None
                 };
                 let mut sources = Vec::new();
@@ -101,6 +106,8 @@ impl<'a> ParticleInputs<'a> {
                     let doc = Collection::read(&data).with_context(|| layer.name.clone())?;
                     sources.push((layer, doc));
                 }
+                // Prefer stock as the write base so the result stays compact
+                // and effects map back to their stock collections.
                 let base = stock.as_ref().unwrap_or(&sources[0].1);
                 if let Some(view) = preview.as_deref_mut() {
                     let parents = view.parents.entry(path.clone()).or_default();
