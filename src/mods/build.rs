@@ -99,6 +99,8 @@ pub struct BuildReport {
     pub missing_materials: Vec<String>,
     /// Whether `gameinfo.txt` was changed from stock to the casual patch.
     pub gameinfo_patched: bool,
+    /// Custom models listed in the QuickPrecache include chain.
+    pub precached_models: usize,
 }
 
 impl BuildPlan {
@@ -152,6 +154,7 @@ impl BuildPlan {
         let mut bytes = 0;
         let mut particles = ParticleInputs::new();
         let mut manifest_source = None;
+        let mut model_paths = Vec::new();
         for layer in self.layers.iter().rev() {
             for (rel, path) in
                 walk_files(&layer.dir).with_context(|| format!("can't read {}", layer.name))?
@@ -162,8 +165,13 @@ impl BuildPlan {
                 }
                 if particles::is_collection(&rel) {
                     particles.push(rel, layer, path);
-                } else if writer.add_file(&rel, path)? {
+                    continue;
+                }
+                if writer.add_file(&rel, path)? {
                     overridden += 1;
+                }
+                if super::quickprecache::wants(&rel) {
+                    model_paths.push(rel);
                 }
             }
         }
@@ -171,6 +179,11 @@ impl BuildPlan {
         let mut preload = super::preload::Preload::default();
         particles.process(tf_dir, Some(&mut writer), None, Some(&mut preload))?;
         let missing_materials = preload.finish(tf_dir, manifest_source.as_deref(), &mut writer)?;
+
+        // Casual: chain map-prop models so they stay loaded on Valve servers.
+        let models = super::quickprecache::collect(model_paths.iter().map(String::as_str));
+        let precache = super::quickprecache::add_to_vpk(&mut writer, &models)?;
+
         let removed = if writer.is_empty() {
             vpk::remove_split(&output)?;
             true
@@ -203,6 +216,7 @@ impl BuildPlan {
             removed,
             missing_materials,
             gameinfo_patched,
+            precached_models: precache.models,
         })
     }
 }

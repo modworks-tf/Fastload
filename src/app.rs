@@ -632,6 +632,12 @@ impl FastloadApp {
             if report.gameinfo_patched {
                 msg.push_str(" gameinfo.txt patched for casual.");
             }
+            if report.precached_models > 0 {
+                msg.push_str(&format!(
+                    " {} models chained for casual.",
+                    report.precached_models
+                ));
+            }
             msg.push_str(" Launch TF2, load an offline map once, then join casual.");
             Status::ok(msg)
         };

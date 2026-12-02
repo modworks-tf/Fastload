@@ -18,6 +18,7 @@ pub mod gameinfo;
 mod import;
 mod particles;
 mod preload;
+mod quickprecache;
 mod originals;
 mod scan;
 use particles::Layer;

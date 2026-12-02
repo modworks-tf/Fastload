@@ -340,6 +340,7 @@ fn builds_turned_on_mods_into_one_vpk() {
             missing_materials: vec![],
             removed: false,
             gameinfo_patched: true,
+            precached_models: 0,
         }
     );
     assert!(!library.needs_build());
