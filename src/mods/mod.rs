@@ -20,6 +20,8 @@ mod import;
 mod particles;
 mod preload;
 mod quickprecache;
+mod relocate;
+mod sound_bypass;
 mod originals;
 mod scan;
 mod vgui;

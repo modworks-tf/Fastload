@@ -158,6 +158,9 @@ impl BuildPlan {
         let mut manifest_source = None;
         let mut model_paths = Vec::new();
         let mut material_keys = std::collections::BTreeSet::new();
+        // Keep file bytes so relocate / sound can rewrite without re-reading disk.
+        let mut staged: std::collections::BTreeMap<String, Vec<u8>> =
+            std::collections::BTreeMap::new();
         for layer in self.layers.iter().rev() {
             for (rel, path) in
                 walk_files(&layer.dir).with_context(|| format!("can't read {}", layer.name))?
@@ -170,7 +173,10 @@ impl BuildPlan {
                     particles.push(rel, layer, path);
                     continue;
                 }
-                if writer.add_file(&rel, path)? {
+                let data = fs::read(&path)
+                    .with_context(|| format!("can't read {}", path.display()))?;
+                staged.insert(rel.clone(), data.clone());
+                if writer.add_bytes(&rel, data)? {
                     overridden += 1;
                 }
                 if super::quickprecache::wants(&rel) {
@@ -186,17 +192,25 @@ impl BuildPlan {
         particles.process(tf_dir, Some(&mut writer), None, Some(&mut preload))?;
         let missing_materials = preload.finish(tf_dir, manifest_source.as_deref(), &mut writer)?;
 
-        // Casual: chain map-prop models so they stay loaded on Valve servers.
+        // Casual: materials under materials/console/… + MDL $cdmaterials rewrite.
+        let (_mats_copied, _mdls) = super::relocate::apply(&mut writer, &staged)?;
+
+        // Casual: sounds under sound/misc/… + script path rewrite.
+        let _sounds = super::sound_bypass::apply(&mut writer, &staged)?;
+
+        // Casual: chain map-prop models (VPK + loose tf/models/precache*.mdl).
         let models = super::quickprecache::collect(model_paths.iter().map(String::as_str));
-        let precache = super::quickprecache::add_to_vpk(&mut writer, &models)?;
+        let precache = super::quickprecache::install(tf_dir, &mut writer, &models)?;
 
         // Casual: off-screen HUD ImagePanels keep materials in memory.
         let vgui_materials = super::vgui::add_to_vpk(&mut writer, &material_keys)?;
 
-        // Casual: cfg that runs `map itemtest` then disconnect on launch.
+        // Casual: one-line cfg in the VPK and as loose tf/cfg/fastload_preload.cfg.
         // User still needs Steam launch option +exec fastload_preload.cfg once.
         if !self.layers.is_empty() {
-            super::autoload::add_to_vpk(&mut writer)?;
+            super::autoload::install(tf_dir, &mut writer)?;
+        } else {
+            super::autoload::remove_loose(tf_dir)?;
         }
 
         let removed = if writer.is_empty() {

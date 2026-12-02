@@ -15,8 +15,10 @@
 //! to stay resident; a later change can swap in a full badge if needed.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::mdl;
 use crate::vpk::VpkWriter;
@@ -101,11 +103,16 @@ pub fn collect<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<String>
     out
 }
 
-/// Build the include-model chain and add every file to `writer`.
+/// Build the include-model chain, add it to `writer`, and also write the
+/// `precache*.mdl` files as **loose files under `tf/models/`** (cueki does this
+/// so the badge include resolves outside the custom VPK).
 ///
-/// No-op when `models` is empty. Returns how many models and batches were
-/// written.
-pub fn add_to_vpk(writer: &mut VpkWriter, models: &BTreeSet<String>) -> Result<Report> {
+/// No-op when `models` is empty.
+pub fn install(
+    tf_dir: &Path,
+    writer: &mut VpkWriter,
+    models: &BTreeSet<String>,
+) -> Result<Report> {
     if models.is_empty() {
         return Ok(Report::default());
     }
@@ -113,7 +120,45 @@ pub fn add_to_vpk(writer: &mut VpkWriter, models: &BTreeSet<String>) -> Result<R
     let list: Vec<&str> = models.iter().map(String::as_str).collect();
     let mut batches = 0usize;
     let mut batch_names: Vec<String> = Vec::new();
+    let models_dir = tf_dir.join("models");
+    fs::create_dir_all(models_dir.join("fastload"))
+        .with_context(|| format!("can't create {}", models_dir.display()))?;
 
+    for (i, chunk) in list.chunks(BATCH_SIZE).enumerate() {
+        let name = format!("{BATCH_PREFIX}{i}.mdl");
+        let bytes = mdl::include_model(&name, chunk)?;
+        writer.add_bytes(&format!("models/{name}"), bytes.clone())?;
+        fs::write(tf_dir.join("models").join(&name), &bytes)
+            .with_context(|| format!("can't write models/{name}"))?;
+        batch_names.push(name);
+        batches += 1;
+    }
+
+    let root = mdl::include_model(ROOT_NAME, &batch_names)?;
+    writer.add_bytes(&format!("models/{ROOT_NAME}"), root.clone())?;
+    fs::write(tf_dir.join("models").join(ROOT_NAME), &root)
+        .with_context(|| "can't write models/fastload/precache.mdl")?;
+
+    // Anchor: scoreboard badge pulls the root in, so the chain stays loaded.
+    let anchor = mdl::include_model(ANCHOR_NAME, &[ROOT_NAME])?;
+    writer.add_bytes(&format!("models/{ANCHOR_NAME}"), anchor)?;
+
+    Ok(Report {
+        models: models.len(),
+        batches,
+    })
+}
+
+/// Legacy name used by older tests.
+#[cfg(test)]
+pub fn add_to_vpk(writer: &mut VpkWriter, models: &BTreeSet<String>) -> Result<Report> {
+    // Tests don't have a real tf dir; only write into the VPK.
+    if models.is_empty() {
+        return Ok(Report::default());
+    }
+    let list: Vec<&str> = models.iter().map(String::as_str).collect();
+    let mut batches = 0usize;
+    let mut batch_names: Vec<String> = Vec::new();
     for (i, chunk) in list.chunks(BATCH_SIZE).enumerate() {
         let name = format!("{BATCH_PREFIX}{i}.mdl");
         let bytes = mdl::include_model(&name, chunk)?;
@@ -121,14 +166,10 @@ pub fn add_to_vpk(writer: &mut VpkWriter, models: &BTreeSet<String>) -> Result<R
         batch_names.push(name);
         batches += 1;
     }
-
     let root = mdl::include_model(ROOT_NAME, &batch_names)?;
     writer.add_bytes(&format!("models/{ROOT_NAME}"), root)?;
-
-    // Anchor: scoreboard badge pulls the root in, so the chain stays loaded.
     let anchor = mdl::include_model(ANCHOR_NAME, &[ROOT_NAME])?;
     writer.add_bytes(&format!("models/{ANCHOR_NAME}"), anchor)?;
-
     Ok(Report {
         models: models.len(),
         batches,
