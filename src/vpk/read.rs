@@ -147,8 +147,13 @@ impl VpkReader {
         Ok(data)
     }
 
+    /// Path of the opened directory / single VPK file.
+    pub fn dir_path(&self) -> &Path {
+        &self.dir_path
+    }
+
     /// Which file holds an entry's archive data, and where in it.
-    fn data_location(&self, entry: &Entry) -> Result<(PathBuf, u64)> {
+    pub fn data_location(&self, entry: &Entry) -> Result<(PathBuf, u64)> {
         if entry.is_embedded() {
             let start = self.header_len() + u64::from(self.tree_len);
             return Ok((self.dir_path.clone(), start + u64::from(entry.offset)));

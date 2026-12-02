@@ -34,15 +34,17 @@ binary (`src/main.rs` and `src/app/`: the egui window).
 | --- | --- |
 | `src/main.rs` | Entry point: window options, icon, and logging setup. Release builds have no console window. |
 | `src/app.rs` | The main window: app state, background jobs, the sidebar with Apply, the Mods page and Settings. |
-| `src/app/setup.rs` | The first-run setup: find TF2, then offer to import what's in `tf/custom`. |
+| `src/app/setup.rs` | The first-run setup: find TF2, check the launch option, then offer to import what's in `tf/custom`. |
+| `src/app/launch.rs` | TF2's preload launch option: the check, the Copy button and Do it for me. Used by setup and Settings. |
 | `src/app/particle_picker.rs` | The Particles tab: simple and detailed views, picking clash winners, and stock effects a mod leaves out. |
 | `src/app/logs.rs` | The logger behind developer mode: the Logs tab and `fastload.log`. |
 | `src/app/updates.rs` | The update pop-up at startup and Settings → Updates. |
 | `src/app/style.rs` | Theme colours, plus the custom widgets: toggle, cards, buttons, and painter-drawn icons. |
+| `src/steam.rs` | Reads and edits TF2's launch options in Steam's `localconfig.vdf` (Steam must be closed to edit it). |
 | `src/tf2.rs` | Finding and validating the TF2 install (Steam libraries, then common paths), and whether TF2 is running. |
 | `src/update.rs` | Asks GitHub's releases API for a version newer than `CARGO_PKG_VERSION`. |
 | `src/mods/mod.rs` | The mod library: adding, ordering, enabling, renaming, particle selections, `library.json`. |
-| `src/mods/import.rs` | Turns a folder, `.zip` or `.vpk` into mods. The slow part runs off the UI thread. |
+| `src/mods/import.rs` | Turns a folder, `.zip`, `.rar`, `.7z` or `.vpk` into mods. The slow part runs off the UI thread. |
 | `src/mods/build.rs` | Conflicts between mods, and building the enabled mods into `tf/custom/_fastload_dir.vpk`. |
 | `src/mods/particles.rs` | Particle previews and per-effect choices used by Apply and the Particles tab. |
 | `src/mods/preload.rs` | Registers merged particle collections in TF2's particle manifest. |
@@ -164,6 +166,9 @@ cargo build --release                       # target/release/fastload.exe
   - `FASTLOAD_LIBRARY`: a throwaway mod library.
   - `FASTLOAD_SETTINGS`: a throwaway settings folder, so the first-run setup
     shows again.
+  - `FASTLOAD_STEAM`: a fake Steam folder (`userdata/<n>/config/localconfig.vdf`)
+    for the launch option check. With it set, Do it for me edits that file and
+    leaves the real Steam running. Never test Do it for me without it.
 - Don't run `cargo fmt` across the whole crate. Not every file is
   rustfmt-formatted, and a crate-wide format buries real changes in noise.
   Format only the files you're working on.

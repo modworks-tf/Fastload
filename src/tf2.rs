@@ -142,7 +142,7 @@ pub fn is_running() -> bool {
 
 /// Lowercase executable names of the running processes.
 #[cfg(windows)]
-fn running_processes() -> Vec<String> {
+pub(crate) fn running_processes() -> Vec<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -175,7 +175,7 @@ fn running_processes() -> Vec<String> {
 }
 
 #[cfg(not(windows))]
-fn running_processes() -> Vec<String> {
+pub(crate) fn running_processes() -> Vec<String> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };

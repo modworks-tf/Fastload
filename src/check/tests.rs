@@ -205,6 +205,23 @@ fn finds_files_tf2_wont_use() {
         ]
     );
     assert_eq!(report.issues[2].files, ["sound/custom/boom.wav"]);
+
+    // Every one of these can be fixed from the mod's right-click menu.
+    let fixes: Vec<(&str, FixAction)> =
+        report.fixes().map(|f| (f.label.as_str(), f.action)).collect();
+    assert_eq!(
+        fixes,
+        [
+            ("Remove 1 unused material", FixAction::Remove),
+            ("Remove 3 unused textures", FixAction::Remove),
+            ("Remove 1 unused sound", FixAction::Remove),
+            ("Move 1 file to the right folder", FixAction::Unnest),
+            ("Remove 1 empty file", FixAction::Remove),
+            ("Remove 2 files TF2 doesn't load", FixAction::Remove),
+        ]
+    );
+    let unnest = report.fixes().find(|f| f.action == FixAction::Unnest).unwrap();
+    assert_eq!(unnest.files, ["materials/materials/oops.vtf"]);
 }
 
 // ---- Against the TF2 install on this machine (cargo test -- --ignored) ----

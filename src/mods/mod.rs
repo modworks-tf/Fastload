@@ -17,6 +17,7 @@ mod autoload;
 mod build;
 pub mod gameinfo;
 mod import;
+mod particle_patch;
 mod particles;
 mod preload;
 mod quickprecache;
@@ -36,7 +37,7 @@ pub use build::{
     BuildPlan, BuildReport, Conflicts, ModConflicts, OUTPUT_NAME, casual_preloader_installed,
 };
 pub use gameinfo::State as GameinfoState;
-pub use import::{PreparedMod, prepare_import};
+pub use import::{EXTENSIONS as IMPORT_EXTENSIONS, PreparedMod, prepare_import};
 pub use originals::{BackupSet, list_backups, move_originals, restore};
 pub use scan::{Unmanaged, is_left_alone, scan_custom};
 
@@ -79,6 +80,7 @@ pub enum Kind {
     Cosmetics,
     Models,
     Skybox,
+    Lightmap,
     Crosshairs,
     Textures,
     Sounds,
@@ -101,6 +103,7 @@ impl Kind {
             Kind::Cosmetics => "Changes cosmetics (models/player/items, workshop items)",
             Kind::Models => "Changes other models, like props",
             Kind::Skybox => "Changes the sky (materials/skybox)",
+            Kind::Lightmap => "Changes how players, weapons and buildings are lit (lightwarp textures)",
             Kind::Crosshairs => "Adds or changes crosshairs (materials/vgui/crosshairs)",
             Kind::Textures => "Changes other textures or materials",
             Kind::Sounds => "Changes sounds",
@@ -124,6 +127,7 @@ impl fmt::Display for Kind {
             Kind::Cosmetics => "Cosmetics",
             Kind::Models => "Models",
             Kind::Skybox => "Skybox",
+            Kind::Lightmap => "Lightmap",
             Kind::Crosshairs => "Crosshairs",
             Kind::Textures => "Textures",
             Kind::Sounds => "Sounds",
@@ -455,6 +459,61 @@ impl Library {
         self.save()
     }
 
+    /// Applies a compatibility checker fix to a mod's files. Returns how many
+    /// files it changed.
+    pub fn fix(&mut self, id: &str, fix: &crate::check::Fix) -> Result<usize> {
+        use crate::check::FixAction;
+        let index = self.index_of(id)?;
+        let dir = self.mod_dir(id);
+        // Paths are lowercase; find each file's real name on disk.
+        let on_disk: std::collections::HashMap<String, PathBuf> =
+            walk_files(&dir)?.into_iter().collect();
+        if fix.action == FixAction::Remove
+            && on_disk.keys().all(|rel| fix.files.contains(rel))
+        {
+            bail!("that would leave {} with no files. Remove the mod instead", self.mods[index].name);
+        }
+
+        let mut changed = 0;
+        for rel in &fix.files {
+            let Some(path) = on_disk.get(rel) else { continue };
+            match fix.action {
+                FixAction::Remove => {
+                    fs::remove_file(path)
+                        .with_context(|| format!("can't remove {}", path.display()))?;
+                }
+                FixAction::Unnest => {
+                    // materials/materials/x -> materials/x
+                    let Some((_, inner)) = rel.split_once('/') else { continue };
+                    if on_disk.contains_key(inner) {
+                        log::warn!("{rel}: {inner} already exists in the mod; left alone");
+                        continue;
+                    }
+                    let target = dir.join(inner);
+                    fs::create_dir_all(target.parent().expect("has a folder"))?;
+                    fs::rename(path, &target)
+                        .with_context(|| format!("can't move {}", path.display()))?;
+                }
+            }
+            remove_empty_parents(&dir, path);
+            changed += 1;
+        }
+
+        let files = walk_files(&dir)?;
+        let m = &mut self.mods[index];
+        m.files = files.len();
+        m.bytes = files
+            .iter()
+            .map(|(_, path)| fs::metadata(path).map_or(0, |meta| meta.len()))
+            .sum();
+        m.kinds = import::detect_kinds(&dir)?;
+        // A rebuild is needed, and the checker looks again.
+        m.updated = unix_now().max(m.updated + 1);
+        log::info!("fixed {}: {} ({changed} changed)", m.name, fix.label);
+        self.save()?;
+        Ok(changed)
+    }
+
     /// Moves a mod to `to` in the load order (0 = highest priority).
     pub fn move_to(&mut self, id: &str, to: usize) -> Result<()> {
         let from = self.index_of(id)?;
@@ -585,6 +644,17 @@ pub(crate) fn walk_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     }
     files.sort();
     Ok(files)
+}
+
+/// Removes the folders above `removed` that are now empty, up to `root`.
+fn remove_empty_parents(root: &Path, removed: &Path) {
+    let mut dir = removed.parent();
+    while let Some(current) = dir {
+        if current == root || !current.starts_with(root) || fs::remove_dir(current).is_err() {
+            break;
+        }
+        dir = current.parent();
+    }
 }
 
 fn unix_now() -> u64 {

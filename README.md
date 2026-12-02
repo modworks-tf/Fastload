@@ -11,20 +11,22 @@ installer, no Python, no folder of support files.
   TF2 in each one, so installs on other drives are found too. If that fails,
   it checks the usual Steam folders on every drive, and you can always pick
   the folder yourself.
-- **First-run setup.** It finds TF2, then offers to import the mods already in
-  `tf/custom`.
-- **Manages your mods.** Add folders, `.zip` or `.vpk` files with the Add mods
-  button or by dropping them on the window. Fastload finds the mod inside
-  wrapper folders, and a zip holding several mods becomes several entries. You
-  can:
+- **First-run setup.** It finds TF2, checks that TF2's Steam launch options
+  include `+exec fastload_preload.cfg` (with a Copy button and steps if not,
+  or **Do it for me**, which closes Steam, adds it and starts Steam again),
+  then offers to import the mods already in `tf/custom`.
+- **Manages your mods.** Add `.zip`, `.rar`, `.7z` or `.vpk` files with the
+  Add mods button (pick as many as you like), or drop them or mod folders on
+  the window. Fastload finds the mod inside wrapper folders, and an archive
+  holding several mods becomes several entries. You can:
   - turn mods on and off
   - drag them into order (higher in the list wins when two mods change the
     same file)
   - rename or remove them
   - search the list, or filter it to mods that overlap or have problems
 
-  Each mod is labelled by what it changes (models, sounds, particles and so
-  on). HUDs aren't managed: they stay in `tf/custom`.
+  Each mod is labelled by what it changes (models, sounds, particles,
+  lightmaps and so on). HUDs aren't managed: they stay in `tf/custom`.
 - **Apply.** Apply builds every mod that's on into one VPK,
   `tf/custom/_fastload_dir.vpk`. Mods imported from `tf/custom` are moved out
   into a backup so they don't load twice, and **Settings → Restore originals**
@@ -36,7 +38,8 @@ installer, no Python, no folder of support files.
 - **Compatibility checker.** Each mod is checked against your other mods and
   TF2's own files. You get a short summary that opens to plain-language
   details: missing textures, broken models, files at paths TF2 never loads,
-  and so on.
+  and so on. Right-click a mod to fix what can be fixed, like removing
+  textures nothing uses or moving files out of a doubled folder.
 - **Update check.** At startup Fastload tells you when a new version is out.
   **Settings → Updates** checks on demand.
 - **Developer mode.** **Settings → Developer mode** adds a Logs tab showing

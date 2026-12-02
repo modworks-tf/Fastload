@@ -94,6 +94,44 @@ pub struct Issue {
     pub explanation: &'static str,
     /// One line per affected file, e.g. `materials/a.vmt: missing models/x.vtf`.
     pub files: Vec<String>,
+    /// What Fastload can do about it, if anything.
+    pub fix: Option<Fix>,
+}
+
+/// A change to a mod's own files that resolves an [`Issue`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    /// Button text, like "Remove 3 unused textures".
+    pub label: String,
+    pub action: FixAction,
+    /// The mod's files it changes (normalized VPK paths).
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixAction {
+    /// Delete the files: TF2 never uses them.
+    Remove,
+    /// Move each file out of its doubled folder (`materials/materials/x`
+    /// becomes `materials/x`).
+    Unnest,
+}
+
+impl Fix {
+    fn new(action: FixAction, label: String, files: &[String]) -> Option<Self> {
+        (!files.is_empty()).then(|| Self {
+            label,
+            action,
+            files: files.to_vec(),
+        })
+    }
+}
+
+impl Report {
+    /// Every fix this report offers, most severe issue first.
+    pub fn fixes(&self) -> impl Iterator<Item = &Fix> {
+        self.issues.iter().filter_map(|i| i.fix.as_ref())
+    }
 }
 
 /// Everything found in one mod.
@@ -227,16 +265,18 @@ impl Checker<'_> {
     fn check(&self, scan: &Scan) -> Report {
         let exists = self.exists;
         let mut issues = Vec::new();
-        let mut add = |severity, title: String, explanation, files: Vec<String>| {
-            if !files.is_empty() {
-                issues.push(Issue {
-                    severity,
-                    title,
-                    explanation,
-                    files,
-                });
-            }
-        };
+        let mut add =
+            |severity, title: String, explanation, files: Vec<String>, fix: Option<Fix>| {
+                if !files.is_empty() {
+                    issues.push(Issue {
+                        severity,
+                        title,
+                        explanation,
+                        files,
+                        fix,
+                    });
+                }
+            };
 
         // ---- Problems ----
 
@@ -272,6 +312,7 @@ impl Checker<'_> {
              In game they show as a purple and black checkerboard. The mod is probably missing \
              files, or the material uses the wrong path.",
             missing_textures,
+            None,
         );
         add(
             Severity::Problem,
@@ -285,6 +326,7 @@ impl Checker<'_> {
             "TF2 can't read these .vmt files, so whatever uses them shows as a checkerboard \
              or not at all.",
             broken_materials,
+            None,
         );
 
         let mut missing_meshes = Vec::new();
@@ -332,6 +374,7 @@ impl Checker<'_> {
             "A model needs its .vvd and .vtx files next to the .mdl. Without them TF2 shows \
              an ERROR model or nothing.",
             missing_meshes,
+            None,
         );
         add(
             Severity::Problem,
@@ -346,6 +389,7 @@ impl Checker<'_> {
              they show as a purple and black checkerboard. The mod is probably missing its \
              .vmt files, or the model was compiled with different material folders.",
             missing_model_materials,
+            None,
         );
         add(
             Severity::Problem,
@@ -358,6 +402,7 @@ impl Checker<'_> {
             ),
             "These .mdl files are damaged or from another Source game, so TF2 can't load them.",
             broken_models,
+            None,
         );
 
         // ---- Warnings ----
@@ -381,6 +426,7 @@ impl Checker<'_> {
              points to them. Mods usually need to use the exact path of the model they \
              replace. The mod may use the wrong folder names.",
             new_models,
+            None,
         );
 
         let unused_materials: Vec<String> = scan
@@ -390,6 +436,11 @@ impl Checker<'_> {
             .filter(|p| p.starts_with("materials/models/"))
             .filter(|p| !self.game.contains(p) && !self.used_materials.contains(p))
             .collect();
+        let fix = Fix::new(
+            FixAction::Remove,
+            count_label(&unused_materials, "Remove 1 unused material", "Remove {} unused materials"),
+            &unused_materials,
+        );
         add(
             Severity::Warning,
             count_title(
@@ -402,6 +453,7 @@ impl Checker<'_> {
             "TF2 has no material at these paths and no model in your mods uses them, so they \
              have no effect. They may be in the wrong folder.",
             unused_materials,
+            fix,
         );
 
         let unused_textures: Vec<String> = scan
@@ -411,6 +463,11 @@ impl Checker<'_> {
             .filter(|p| p.ends_with(".vtf"))
             .filter(|p| !self.game.contains(p) && !self.used_textures.contains(p))
             .collect();
+        let fix = Fix::new(
+            FixAction::Remove,
+            count_label(&unused_textures, "Remove 1 unused texture", "Remove {} unused textures"),
+            &unused_textures,
+        );
         add(
             Severity::Warning,
             count_title(
@@ -423,6 +480,7 @@ impl Checker<'_> {
             "TF2 has no texture at these paths and no material in your mods uses them, so \
              they have no effect. They may be in the wrong folder, or a .vmt is missing.",
             unused_textures,
+            fix,
         );
 
         let unused_sounds: Vec<String> = scan
@@ -432,6 +490,11 @@ impl Checker<'_> {
             .filter(|p| p.starts_with("sound/") && (p.ends_with(".wav") || p.ends_with(".mp3")))
             .filter(|p| !self.game.contains(p) && !self.all_scripts.contains(&p["sound/".len()..]))
             .collect();
+        let fix = Fix::new(
+            FixAction::Remove,
+            count_label(&unused_sounds, "Remove 1 unused sound", "Remove {} unused sounds"),
+            &unused_sounds,
+        );
         add(
             Severity::Warning,
             count_title(
@@ -444,6 +507,7 @@ impl Checker<'_> {
             "TF2 has no sound at these paths and no sound script in your mods plays them, so \
              you won't hear them. They may be in the wrong folder or need their script.",
             unused_sounds,
+            fix,
         );
 
         let nested: Vec<String> = scan
@@ -455,6 +519,11 @@ impl Checker<'_> {
                 matches!((parts.next(), parts.next()), (Some(a), Some(b)) if a == b)
             })
             .collect();
+        let fix = Fix::new(
+            FixAction::Unnest,
+            count_label(&nested, "Move 1 file to the right folder", "Move {} files to the right folders"),
+            &nested,
+        );
         add(
             Severity::Warning,
             count_title(
@@ -467,6 +536,7 @@ impl Checker<'_> {
             "These sit in a folder inside a folder of the same name (like materials/materials), \
              so TF2 looks in the wrong place for them.",
             nested,
+            fix,
         );
 
         let empty: Vec<String> = scan
@@ -475,12 +545,18 @@ impl Checker<'_> {
             .filter(|(_, _, size)| *size == 0)
             .map(|(p, _, _)| p.clone())
             .collect();
+        let fix = Fix::new(
+            FixAction::Remove,
+            count_label(&empty, "Remove 1 empty file", "Remove {} empty files"),
+            &empty,
+        );
         add(
             Severity::Warning,
             count_title(empty.len(), "file is", "files are", "empty", "empty"),
             "Empty files replace TF2's versions with nothing, which can make things invisible \
              or silent.",
             empty,
+            fix,
         );
 
         // ---- Notes ----
@@ -498,6 +574,11 @@ impl Checker<'_> {
                     .is_some_and(|(_, exts)| !exts.contains(&ext))
             })
             .collect();
+        let fix = Fix::new(
+            FixAction::Remove,
+            count_label(&unloaded, "Remove 1 file TF2 doesn't load", "Remove {} files TF2 doesn't load"),
+            &unloaded,
+        );
         add(
             Severity::Note,
             count_title(
@@ -510,10 +591,20 @@ impl Checker<'_> {
             "These are file types TF2 doesn't read from this folder, usually source art or \
              readmes. They're harmless but make the VPK bigger.",
             unloaded,
+            fix,
         );
 
         issues.sort_by_key(|i| i.severity);
         Report { issues }
+    }
+}
+
+/// `one` for a single file, else `many` with `{}` replaced by the count.
+fn count_label(files: &[String], one: &str, many: &str) -> String {
+    if files.len() == 1 {
+        one.to_owned()
+    } else {
+        many.replace("{}", &files.len().to_string())
     }
 }
 

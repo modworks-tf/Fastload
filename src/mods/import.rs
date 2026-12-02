@@ -1,9 +1,10 @@
-//! Turning a folder, `.zip` or `.vpk` into mods ready to add to the library.
+//! Turning a folder, archive (`.zip`, `.rar`, `.7z`) or `.vpk` into mods ready to add to the library.
 //!
 //! Importing happens in two steps so the slow part can run off the UI
 //! thread: [`prepare_import`] copies or extracts the files into the
 //! library's staging folder, then [`super::Library::add`] moves them in.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
@@ -31,7 +32,10 @@ pub struct PreparedMod {
     pub kinds: Vec<Kind>,
 }
 
-/// Prepares everything in `path` (a folder, `.zip` or `.vpk`) for adding to
+/// File types Add mods accepts, besides folders.
+pub const EXTENSIONS: &[&str] = &["zip", "rar", "7z", "vpk"];
+
+/// Prepares everything in `path` (a folder, archive or `.vpk`) for adding to
 /// the library at `library_root`. One path can hold several mods, for
 /// example a zip of separate mod folders.
 pub fn prepare_import(library_root: &Path, path: &Path) -> Result<Vec<PreparedMod>> {
@@ -43,17 +47,25 @@ pub fn prepare_import(library_root: &Path, path: &Path) -> Result<Vec<PreparedMo
         return prepare_dir(&staging, path, &source, &source);
     }
     match extension(path).as_str() {
-        "zip" => {
+        ext @ ("zip" | "rar" | "7z") => {
             let extracted = tempfile::Builder::new()
-                .prefix("zip-")
+                .prefix("archive-")
                 .tempdir_in(&staging)?;
-            extract_zip(path, extracted.path())
-                .with_context(|| format!("can't extract {source}"))?;
+            let started = std::time::Instant::now();
+            match ext {
+                "zip" => extract_zip(path, extracted.path()),
+                "rar" => extract_rar(path, extracted.path()),
+                _ => extract_7z(path, extracted.path()),
+            }
+            .with_context(|| format!("can't extract {source}"))?;
+            log::debug!("extracted {source} in {:.2?}", started.elapsed());
             prepare_dir(&staging, extracted.path(), &stem(path), &source)
         }
         "vpk" => Ok(vec![prepare_vpk(&staging, path, &source)?]),
-        "" => bail!("{source} isn't a folder, .zip or .vpk"),
-        other => bail!("{source}: .{other} files aren't supported. Add a folder, .zip or .vpk"),
+        "" => bail!("{source} isn't a folder, archive or .vpk"),
+        other => bail!(
+            "{source}: .{other} files aren't supported. Add a folder, .zip, .rar, .7z or .vpk"
+        ),
     }
 }
 
@@ -260,6 +272,50 @@ fn extract_zip(zip_path: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Extracts a RAR archive (any version). Links are skipped and every file
+/// stays inside `to`.
+fn extract_rar(path: &Path, to: &Path) -> Result<()> {
+    let archive = rars::ArchiveReader::read_path(path).map_err(rar_error)?;
+    let options = rars::ExtractDirOptions::default()
+        .with_symlinks(rars::SymlinkPolicy::Skip)
+        .with_restore_times(false);
+    archive.extract_to_dir(to, &options).map_err(rar_error)?;
+    Ok(())
+}
+
+fn rar_error(error: rars::Error) -> anyhow::Error {
+    match error.kind() {
+        rars::ErrorKind::BadPassword | rars::ErrorKind::PasswordRequired => {
+            anyhow::anyhow!("it's password protected. Extract it yourself, then add the folder")
+        }
+        _ => anyhow::anyhow!("{error}"),
+    }
+}
+
+/// Extracts a 7-Zip archive, refusing entries that would land outside `to`.
+fn extract_7z(path: &Path, to: &Path) -> Result<()> {
+    let root = to.to_path_buf();
+    sevenz_rust2::decompress_file_with_extract_fn(path, to, |entry, reader, dest| {
+        let inside = dest.starts_with(&root)
+            && !dest
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !inside {
+            return Err(sevenz_rust2::Error::Other(Cow::Owned(format!(
+                "{:?} would be extracted outside the folder",
+                entry.name()
+            ))));
+        }
+        sevenz_rust2::default_entry_extract_fn(entry, reader, dest)
+    })
+    .map_err(|e| match e {
+        sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => {
+            anyhow::anyhow!("it's password protected. Extract it yourself, then add the folder")
+        }
+        e => anyhow::anyhow!("{e}"),
+    })
+}
+
 /// Works out what a mod changes from its file paths (and, for models,
 /// whether they're animation-only). Folder names follow TF2's layout, so
 /// this is a good guess but not a guarantee.
@@ -296,6 +352,12 @@ fn kind_of(path: &str, disk: &Path, is_hud: bool) -> Option<Kind> {
     }
     let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
     let (top, rest) = path.split_once('/').unwrap_or((path, ""));
+    // Lightwarps are the shading ramps players, weapons and buildings use
+    // (`materials/models/lightwarps/…`, `pyro_lightwarp.vtf`).
+    let file = path.rsplit('/').next().unwrap_or(path);
+    if top == "materials" && (file.contains("lightwarp") || file.contains("lightmap")) {
+        return Some(Kind::Lightmap);
+    }
     Some(match top {
         "particles" => Kind::Particles,
         "models" => {

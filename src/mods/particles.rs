@@ -78,6 +78,7 @@ impl<'a> ParticleInputs<'a> {
         mut writer: Option<&mut VpkWriter>,
         mut preview: Option<&mut ParticlePreview>,
         mut preload: Option<&mut super::preload::Preload>,
+        mut merged_out: Option<&mut BTreeMap<String, Vec<u8>>>,
     ) -> Result<()> {
         if self.groups.is_empty() {
             return Ok(());
@@ -87,7 +88,10 @@ impl<'a> ParticleInputs<'a> {
         for (path, group) in self.groups {
             let result = (|| -> Result<()> {
                 let stock = if archive.contains(&path) {
-                    Some(Collection::read(&archive.read(&path)?).context("stock collection")?)
+                    Some(
+                        Collection::read(&super::particle_patch::read_stock(&archive, &path)?)
+                            .context("stock collection")?,
+                    )
                 } else {
                     None
                 };
@@ -164,8 +168,14 @@ impl<'a> ParticleInputs<'a> {
                             .insert(path.clone(), options);
                     }
                 }
-                if changed && let Some(out) = writer.as_deref_mut() {
-                    out.add_bytes(&path, base.write(&winners)?)?;
+                if changed {
+                    let bytes = base.write(&winners)?;
+                    if let Some(out) = writer.as_deref_mut() {
+                        out.add_bytes(&path, bytes.clone())?;
+                    }
+                    if let Some(map) = merged_out.as_deref_mut() {
+                        map.insert(path.clone(), bytes);
+                    }
                     if let Some(preload) = preload.as_deref_mut() {
                         preload.add_collection(&path, &winners, stock.as_ref())?;
                     }

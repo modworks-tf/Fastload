@@ -223,48 +223,60 @@ impl FastloadApp {
                     );
                     return;
                 }
-                let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                // One read-only text box, so lines can be selected with the
+                // mouse (across lines too) and copied with Ctrl+C.
+                let job = log_job(ui, &shown);
+                drop(entries);
+                let mut text = job.text.as_str();
+                let mut layouter = |ui: &egui::Ui, _: &dyn egui::TextBuffer, _: f32| {
+                    ui.fonts_mut(|f| f.layout_job(job.clone()))
+                };
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
-                    .show_rows(ui, row_height, shown.len(), |ui, rows| {
-                        for entry in &shown[rows] {
-                            log_row(ui, entry);
-                        }
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .id_salt("log-text")
+                                .frame(egui::Frame::NONE)
+                                .desired_width(f32::INFINITY)
+                                .layouter(&mut layouter),
+                        );
                     });
             });
     }
 }
 
-fn log_row(ui: &mut egui::Ui, entry: &Entry) {
-    let level_color = match entry.level {
-        log::Level::Error => ERR_COLOR,
-        log::Level::Warn => WARN_COLOR,
-        log::Level::Info => OK_COLOR,
-        _ => TEXT_WEAK,
-    };
-    let text_color = if entry.level <= log::Level::Info {
-        style::TEXT
-    } else {
-        TEXT_WEAK
-    };
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            RichText::new(format!("{:>9.3}", entry.secs))
-                .monospace()
-                .color(TEXT_WEAK),
-        );
-        ui.label(
-            RichText::new(format!("{:<5}", entry.level))
-                .monospace()
-                .color(level_color),
-        );
-        ui.label(
-            RichText::new(format!("[{}]", entry.target))
-                .monospace()
-                .color(TEXT_WEAK),
-        );
-        ui.add(egui::Label::new(RichText::new(&entry.text).monospace().color(text_color)).extend());
-    });
+/// The shown lines as one coloured block of text.
+fn log_job(ui: &egui::Ui, shown: &[&Entry]) -> egui::text::LayoutJob {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let format = |color: Color32| egui::TextFormat::simple(font.clone(), color);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    for (i, entry) in shown.iter().enumerate() {
+        let level_color = match entry.level {
+            log::Level::Error => ERR_COLOR,
+            log::Level::Warn => WARN_COLOR,
+            log::Level::Info => OK_COLOR,
+            _ => TEXT_WEAK,
+        };
+        let text_color = if entry.level <= log::Level::Info {
+            style::TEXT
+        } else {
+            TEXT_WEAK
+        };
+        if i > 0 {
+            job.append(
+                "
+",
+                0.0,
+                format(TEXT_WEAK),
+            );
+        }
+        job.append(&format!("{:>9.3}s ", entry.secs), 0.0, format(TEXT_WEAK));
+        job.append(&format!("{:<5} ", entry.level), 0.0, format(level_color));
+        job.append(&format!("[{}] ", entry.target), 0.0, format(TEXT_WEAK));
+        job.append(&entry.text, 0.0, format(text_color));
+    }
+    job
 }

@@ -1,5 +1,6 @@
 //! The Fastload window.
 
+mod launch;
 mod logs;
 mod particle_picker;
 mod setup;
@@ -132,6 +133,9 @@ pub struct FastloadApp {
     /// Mod waiting for a second click on Remove, and when the first click was.
     /// It goes back to "Remove" after a few seconds.
     confirm_remove: Option<(String, std::time::Instant)>,
+    /// A fix in a mod's right-click menu waiting for a second click: the
+    /// mod, the fix's label, and when the first click was.
+    confirm_fix: Option<(String, String, std::time::Instant)>,
     /// Mod being renamed, with the name typed so far.
     renaming: Option<(String, String)>,
     /// Focus the rename box on the next frame.
@@ -159,6 +163,8 @@ pub struct FastloadApp {
     logo: egui::TextureHandle,
     /// The first-run setup, while it's showing.
     setup: Option<setup::Setup>,
+    /// TF2's launch option for the automatic preload.
+    launch: launch::LaunchView,
 }
 
 /// The compatibility checker's state. Checks run on a background thread
@@ -222,6 +228,8 @@ impl FastloadApp {
             job: None,
             queued_imports: Vec::new(),
             confirm_remove: None,
+            confirm_fix: None,
+            launch: Default::default(),
             renaming: None,
             focus_rename: false,
             tf2_running: false,
@@ -644,10 +652,12 @@ impl FastloadApp {
                     report.vgui_materials
                 ));
             }
-            msg.push_str(&format!(
-                " Add Steam launch option {} so TF2 preloads offline automatically, then join casual.",
-                mods::PRELOAD_LAUNCH_OPTION
-            ));
+            if !self.launch.is_set() {
+                msg.push_str(&format!(
+                    " Add Steam launch option {} so TF2 preloads offline automatically, then join casual.",
+                    mods::PRELOAD_LAUNCH_OPTION
+                ));
+            }
             Status::ok(msg)
         };
         match moved {
@@ -880,26 +890,21 @@ impl FastloadApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
-                    ui.menu_button(RichText::new("Add mods").strong(), |ui| {
-                        if ui.button("Folder").clicked() {
-                            ui.close();
-                            if let Some(dirs) =
-                                rfd::FileDialog::new().set_title("Add mod folders").pick_folders()
-                            {
-                                self.import(ui.ctx(), dirs);
-                            }
-                        }
-                        if ui.button(".zip or .vpk").clicked() {
-                            ui.close();
-                            if let Some(files) = rfd::FileDialog::new()
-                                .set_title("Add mods")
-                                .add_filter("Mods", &["zip", "vpk"])
-                                .pick_files()
-                            {
-                                self.import(ui.ctx(), files);
-                            }
-                        }
-                    });
+                    if ui
+                        .button(RichText::new("Add mods").strong())
+                        .on_hover_text(
+                            "Pick one or more .zip, .rar, .7z or .vpk files. To add a mod \
+                             folder, drop it on this window.",
+                        )
+                        .clicked()
+                        && let Some(files) = rfd::FileDialog::new()
+                            .set_title("Add mods")
+                            .add_filter("Mods (.zip, .rar, .7z, .vpk)", mods::IMPORT_EXTENSIONS)
+                            .add_filter("All files", &["*"])
+                            .pick_files()
+                    {
+                        self.import(ui.ctx(), files);
+                    }
                     if ui
                         .add_enabled(self.install.is_some(), egui::Button::new("Scan tf/custom"))
                         .on_hover_text("Find mods in TF2's custom folder that aren't in Fastload yet")
@@ -935,7 +940,7 @@ impl FastloadApp {
                 ui.label(RichText::new("No mods yet").size(19.0).strong());
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Drop a mod folder, .zip or .vpk on this window, or use Add mods.")
+                    RichText::new("Drop a mod folder, .zip, .rar, .7z or .vpk on this window, or use Add mods.")
                         .color(style::TEXT_WEAK),
                 );
             });
@@ -1044,7 +1049,7 @@ impl FastloadApp {
                         .is_some_and(|dragged| *dragged == m.id);
                     let card_ui = egui::UiBuilder::new()
                         .id_salt(("mod-card", m.id.as_str()))
-                        .sense(egui::Sense::drag());
+                        .sense(egui::Sense::click_and_drag());
                     let row = ui.scope_builder(card_ui, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         style::card(false, m.enabled).show(ui, |ui| {
@@ -1200,6 +1205,20 @@ impl FastloadApp {
                     if row.response.drag_started() {
                         egui::DragAndDrop::set_payload(ui.ctx(), m.id.clone());
                     }
+                    // Stays open on a first click, so a fix can ask "Are you sure?".
+                    egui::Popup::context_menu(&row.response)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            if let Some(picked) = mod_menu(
+                                ui,
+                                m,
+                                self.checks.reports.get(&m.id),
+                                self.checks.running.is_some(),
+                                self.confirm_fix.as_ref(),
+                            ) {
+                                action = Some(picked);
+                            }
+                        });
                     if being_dragged {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                         // Dim the card that's being moved.
@@ -1250,12 +1269,16 @@ impl FastloadApp {
             });
 
         if let Some(action) = action {
-            // Any other action cancels a pending remove.
+            // Any other action cancels a pending remove or fix.
             let pending = self.confirm_remove.as_ref().map(|(id, _)| id.clone());
+            let pending_fix = self.confirm_fix.clone();
             action(self);
             let still = self.confirm_remove.as_ref().map(|(id, _)| id.clone());
             if pending.is_some() && still == pending {
                 self.confirm_remove = None;
+            }
+            if pending_fix.is_some() && self.confirm_fix == pending_fix {
+                self.confirm_fix = None;
             }
         }
     }
@@ -1355,24 +1378,9 @@ impl FastloadApp {
                     )
                     .color(style::TEXT_WEAK),
                 );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Steam launch option (once):  {}",
-                        mods::PRELOAD_LAUNCH_OPTION
-                    ))
-                    .monospace()
-                    .color(style::TEXT_WEAK)
-                    .small(),
-                );
-                ui.label(
-                    RichText::new(
-                        "That runs map itemtest then disconnect at launch so you don't preload by hand.",
-                    )
-                    .color(style::TEXT_WEAK)
-                    .small(),
-                );
-                ui.add_space(4.0);
+                ui.add_space(8.0);
+                self.launch_option_ui(ui);
+                ui.add_space(8.0);
                 let ready = self.install.is_some() && self.job.is_none();
                 let status_text = match self.install.as_ref() {
                     Some(install) => match mods::gameinfo::state(&install.tf_dir) {
@@ -1621,6 +1629,114 @@ impl eframe::App for FastloadApp {
 }
 
 /// A mod's compatibility report: a one-line summary that opens to the details.
+/// How long a fix in the right-click menu waits for its second click.
+const CONFIRM_FIX_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A mod card's right-click menu: fixes for what the checker found, and
+/// a few shortcuts. Returns what was picked.
+fn mod_menu(
+    ui: &mut egui::Ui,
+    m: &mods::Mod,
+    report: Option<&check::Report>,
+    checking: bool,
+    confirm: Option<&(String, String, std::time::Instant)>,
+) -> Option<Action> {
+    let mut picked: Option<Action> = None;
+    ui.set_min_width(220.0);
+    let fixes: Vec<check::Fix> = report.map(|r| r.fixes().cloned().collect()).unwrap_or_default();
+    let confirming = |label: &str| {
+        confirm.is_some_and(|(id, l, since)| {
+            *id == m.id && l == label && since.elapsed() < CONFIRM_FIX_FOR
+        })
+    };
+    if let Some((_, _, since)) = confirm
+        && let Some(left) = CONFIRM_FIX_FOR.checked_sub(since.elapsed())
+    {
+        ui.ctx().request_repaint_after(left);
+    }
+
+    if fixes.is_empty() {
+        let text = if report.is_none() && checking {
+            "Checking for problems…"
+        } else if report.is_some_and(|r| !r.is_clean()) {
+            "Fastload can't fix these problems by itself"
+        } else {
+            "Nothing to fix"
+        };
+        ui.label(RichText::new(text).weak());
+    } else {
+        ui.label(RichText::new("Fix").weak().small());
+        // (label, fixes it applies)
+        let mut entries: Vec<(String, Vec<check::Fix>)> =
+            fixes.iter().map(|f| (f.label.clone(), vec![f.clone()])).collect();
+        if fixes.len() > 1 {
+            entries.push(("Fix all of the above".to_owned(), fixes.clone()));
+        }
+        for (label, todo) in entries {
+            let sure = confirming(&label);
+            let text = if sure {
+                RichText::new("Are you sure? Click again").color(ERR_COLOR)
+            } else {
+                RichText::new(&label)
+            };
+            let hover = match todo.as_slice() {
+                [one] if one.action == check::FixAction::Unnest => {
+                    "Moves these files up out of the doubled folder"
+                }
+                [_] => "Deletes these files from Fastload's copy of the mod",
+                _ => "Applies every fix in this list",
+            };
+            if ui.button(text).on_hover_text(hover).clicked() {
+                let id = m.id.clone();
+                if sure {
+                    ui.close();
+                    picked = Some(Box::new(move |app: &mut FastloadApp| {
+                        app.confirm_fix = None;
+                        app.change_library(|l| {
+                            for fix in &todo {
+                                l.fix(&id, fix)?;
+                            }
+                            Ok(())
+                        });
+                    }));
+                } else {
+                    picked = Some(Box::new(move |app: &mut FastloadApp| {
+                        app.confirm_fix = Some((id, label, std::time::Instant::now()));
+                    }));
+                }
+            }
+        }
+    }
+
+    ui.separator();
+    if ui.button(if m.enabled { "Turn off" } else { "Turn on" }).clicked() {
+        ui.close();
+        let (id, on) = (m.id.clone(), !m.enabled);
+        picked = Some(Box::new(move |app: &mut FastloadApp| {
+            app.change_library(|l| l.set_enabled(&id, on));
+        }));
+    }
+    if ui.button("Rename").clicked() {
+        ui.close();
+        let (id, name) = (m.id.clone(), m.name.clone());
+        picked = Some(Box::new(move |app: &mut FastloadApp| {
+            app.renaming = Some((id, name));
+            app.focus_rename = true;
+        }));
+    }
+    if ui.button("Show files").clicked() {
+        ui.close();
+        let id = m.id.clone();
+        picked = Some(Box::new(move |app: &mut FastloadApp| {
+            if let Ok(library) = &app.library {
+                let dir = library.mod_dir(&id);
+                app.open_in_file_manager(&dir);
+            }
+        }));
+    }
+    picked
+}
+
 fn issues_view(ui: &mut egui::Ui, id: &str, report: Option<&check::Report>, checking: bool) {
     let Some(report) = report else {
         if checking {
@@ -1664,6 +1780,16 @@ fn issues_view(ui: &mut egui::Ui, id: &str, report: Option<&check::Report>, chec
                 Severity::Note => title,
             });
             ui.label(RichText::new(issue.explanation).weak().small());
+            if let Some(fix) = &issue.fix {
+                ui.label(
+                    RichText::new(format!(
+                        "To fix this, right-click the mod and pick \"{}\"",
+                        fix.label
+                    ))
+                    .color(ACCENT)
+                    .small(),
+                );
+            }
             for file in issue.files.iter().take(SHOWN) {
                 ui.label(RichText::new(file).monospace().small());
             }
@@ -1686,6 +1812,7 @@ fn kind_tag(ui: &mut egui::Ui, kind: Kind) {
             Color32::from_rgb(0x4F, 0x9D, 0xF2)
         }
         Kind::Skybox | Kind::Crosshairs | Kind::Textures => Color32::from_rgb(0x5C, 0xC2, 0x7A),
+        Kind::Lightmap => Color32::from_rgb(0xE8, 0xC5, 0x4A),
         Kind::Sounds | Kind::VoiceLines | Kind::Hitsounds => Color32::from_rgb(0xE5, 0x6B, 0xA0),
         Kind::Scripts | Kind::Config | Kind::Other => Color32::from_gray(150),
     };

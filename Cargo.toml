@@ -13,9 +13,11 @@ eframe = { version = "0.37", default-features = false, features = ["default_font
 keyvalues-parser = "0.2.4"
 log = "0.4"
 md-5 = "0.11"
+rars = { version = "0.13", default-features = false }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd", "util"] }
 steamlocate = "2.1"
 tempfile = "3"
 ureq = "3"
@@ -23,6 +25,9 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 png = "0.18"
+# Only to build test archives; the app itself only reads them.
+rars = { version = "0.13", default-features = false, features = ["write"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "util"] }
 
 [profile.release]
 opt-level = 3

@@ -634,3 +634,103 @@ fn saves_many_particle_choices_at_once() {
     assert!(library.select_particles(&bad).is_err());
     assert!(library.get("booms").unwrap().particles.is_empty());
 }
+
+#[test]
+fn imports_rar_and_7z() {
+    let (dir, mut library) = new_library();
+    let files = [
+        ("Cool Sky/materials/skybox/sky_bk.vtf", "sky"),
+        ("Cool Sky/sound/ui/hitsound.wav", "ding"),
+    ];
+
+    let rar = dir.path().join("Cool Sky.rar");
+    let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar50);
+    for (name, data) in files {
+        builder
+            .add_bytes(name.as_bytes().to_vec(), data.as_bytes().to_vec(), None, None)
+            .unwrap();
+    }
+    fs::write(&rar, builder.to_bytes().unwrap()).unwrap();
+
+    let src = dir.path().join("src");
+    for (name, data) in files {
+        write(&src, name, data);
+    }
+    let seven = dir.path().join("Other Sky.7z");
+    sevenz_rust2::compress_to_path(&src, &seven).unwrap();
+
+    for (archive, name) in [(&rar, "Cool Sky"), (&seven, "Other Sky")] {
+        let prepared = prepare_import(library.root(), archive).unwrap();
+        assert_eq!(prepared.len(), 1, "{name}");
+        let mut kinds = prepared[0].kinds.clone();
+        kinds.sort();
+        assert_eq!(kinds, [Kind::Skybox, Kind::Hitsounds], "{name}");
+        assert_eq!(prepared[0].files, 2, "{name}");
+        library.add(prepared).unwrap();
+    }
+    let sky = library.mod_dir(&library.mods()[0].id);
+    assert_eq!(fs::read_to_string(sky.join("sound/ui/hitsound.wav")).unwrap(), "ding");
+}
+
+#[test]
+fn rejects_damaged_archives() {
+    let (dir, library) = new_library();
+    for name in ["broken.rar", "broken.7z"] {
+        let path = dir.path().join(name);
+        fs::write(&path, b"not an archive").unwrap();
+        assert!(import_err(&library, &path).contains("can't extract"), "{name}");
+    }
+    let path = dir.path().join("mod.tar");
+    fs::write(&path, b"x").unwrap();
+    assert!(import_err(&library, &path).contains(".rar, .7z"));
+}
+
+#[test]
+fn labels_lightwarps_as_lightmaps() {
+    let (dir, library) = new_library();
+    let src = dir.path().join("Flat");
+    write(&src, "materials/models/lightwarps/weapon_lightwarp.vtf", "x");
+    write(&src, "materials/models/player/pyro/pyro_lightwarp.vtf", "x");
+    let kinds = prepare_import(library.root(), &src).unwrap().remove(0).kinds;
+    assert_eq!(kinds, [Kind::Lightmap]);
+}
+
+#[test]
+fn fixes_remove_and_unnest_files() {
+    use crate::check::{Fix, FixAction};
+    let (dir, mut library) = new_library();
+    let src = dir.path().join("Messy");
+    write(&src, "materials/models/a.vmt", "\"VertexLitGeneric\" {}");
+    write(&src, "materials/unused/b.vtf", "texture");
+    write(&src, "sound/sound/c.wav", "wav");
+    write(&src, "sound/d.wav", "wav");
+    let id = import(&mut library, &src).remove(0);
+    let before = library.get(&id).unwrap().updated;
+    let fix = |action, files: &[&str]| Fix {
+        label: "Fix".into(),
+        action,
+        files: files.iter().map(|f| f.to_string()).collect(),
+    };
+
+    let changed = library
+        .fix(&id, &fix(FixAction::Remove, &["materials/unused/b.vtf"]))
+        .unwrap();
+    assert_eq!(changed, 1);
+    let mod_dir = library.mod_dir(&id);
+    assert!(!mod_dir.join("materials/unused").exists(), "empty folder left behind");
+
+    library
+        .fix(&id, &fix(FixAction::Unnest, &["sound/sound/c.wav"]))
+        .unwrap();
+    assert!(mod_dir.join("sound/c.wav").is_file());
+    assert!(!mod_dir.join("sound/sound").exists());
+
+    let m = library.get(&id).unwrap();
+    assert_eq!(m.files, 3);
+    assert!(m.updated > before, "a fix must flag a rebuild");
+
+    // Removing everything is refused.
+    let all = ["materials/models/a.vmt", "sound/c.wav", "sound/d.wav"];
+    assert!(library.fix(&id, &fix(FixAction::Remove, &all)).is_err());
+    assert_eq!(library.get(&id).unwrap().files, 3);
+}

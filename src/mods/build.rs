@@ -129,7 +129,7 @@ impl BuildPlan {
             }
         }
         let mut preview = ParticlePreview::default();
-        inputs.process(tf, None, Some(&mut preview), None)?;
+        inputs.process(tf, None, Some(&mut preview), None, None)?;
         for (id, path) in files {
             if preview.packs.contains_key(id) {
                 let winner = owners[&path].clone();
@@ -189,8 +189,29 @@ impl BuildPlan {
         }
 
         let mut preload = super::preload::Preload::default();
-        particles.process(tf_dir, Some(&mut writer), None, Some(&mut preload))?;
+        let mut merged_particles = std::collections::BTreeMap::new();
+        particles.process(
+            tf_dir,
+            Some(&mut writer),
+            None,
+            Some(&mut preload),
+            Some(&mut merged_particles),
+        )?;
         let missing_materials = preload.finish(tf_dir, manifest_source.as_deref(), &mut writer)?;
+
+        // Casual: size-matched in-place patch into tf2_misc when the merged
+        // particle fits. Oversized files stay only in the custom VPK.
+        // Also puts back stock particles that no mod changes any more.
+        let particle_patch = super::particle_patch::apply(tf_dir, &merged_particles)?;
+        if particle_patch.patched + particle_patch.restored > 0 {
+            log::info!(
+                "in-place particle patch: {} ok, {} too large, {} no stock entry, {} put back",
+                particle_patch.patched,
+                particle_patch.too_large,
+                particle_patch.missing_stock,
+                particle_patch.restored
+            );
+        }
 
         // Casual: materials under materials/console/… + MDL $cdmaterials rewrite.
         let (_mats_copied, _mdls) = super::relocate::apply(&mut writer, &staged)?;
@@ -205,12 +226,10 @@ impl BuildPlan {
         // Casual: off-screen HUD ImagePanels keep materials in memory.
         let vgui_materials = super::vgui::add_to_vpk(&mut writer, &material_keys)?;
 
-        // Casual: one-line cfg in the VPK and as loose tf/cfg/fastload_preload.cfg.
+        // Casual: one-line cfg inside the Apply VPK only.
         // User still needs Steam launch option +exec fastload_preload.cfg once.
         if !self.layers.is_empty() {
-            super::autoload::install(tf_dir, &mut writer)?;
-        } else {
-            super::autoload::remove_loose(tf_dir)?;
+            super::autoload::add_to_vpk(&mut writer)?;
         }
 
         let removed = if writer.is_empty() {

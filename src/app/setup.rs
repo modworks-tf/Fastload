@@ -1,5 +1,5 @@
-//! The first-run setup: find TF2, then offer to import the mods already in
-//! `tf/custom`.
+//! The first-run setup: find TF2, check its launch option, then offer to
+//! import the mods already in `tf/custom`.
 
 use eframe::egui::{self, RichText};
 
@@ -25,6 +25,7 @@ pub struct Setup {
 enum Step {
     #[default]
     Game,
+    Launch,
     Import,
 }
 
@@ -32,7 +33,11 @@ impl FastloadApp {
     /// Draws the setup screen until the user finishes or skips it.
     pub(super) fn setup_screen(&mut self, ui: &mut egui::Ui) {
         let Some(setup) = &self.setup else { return };
-        let step_game = setup.step == Step::Game;
+        let step = match setup.step {
+            Step::Game => "Step 1 of 3: find Team Fortress 2",
+            Step::Launch => "Step 2 of 3: preload your mods automatically",
+            Step::Import => "Step 3 of 3: import your mods",
+        };
 
         egui::CentralPanel::default().show(ui, |ui| {
             // Scrolls when the window is too small to show everything.
@@ -48,18 +53,13 @@ impl FastloadApp {
                         ui.add_space(10.0);
                         ui.label(RichText::new("Welcome to Fastload").size(26.0).strong());
                         ui.label(
-                            RichText::new(if step_game {
-                                "Step 1 of 2: find Team Fortress 2"
-                            } else {
-                                "Step 2 of 2: import your mods"
-                            })
-                            .color(TEXT_WEAK),
+                            RichText::new(step).color(TEXT_WEAK),
                         );
                         ui.add_space(18.0);
-                        if step_game {
-                            self.setup_game_step(ui);
-                        } else {
-                            self.setup_import_step(ui);
+                        match self.setup.as_ref().map(|s| &s.step) {
+                            Some(Step::Game) => self.setup_game_step(ui),
+                            Some(Step::Launch) => self.setup_launch_step(ui),
+                            _ => self.setup_import_step(ui),
                         }
                         ui.add_space(20.0);
                     });
@@ -120,8 +120,35 @@ impl FastloadApp {
             .clicked()
             && let Some(setup) = &mut self.setup
         {
-            setup.step = Step::Import;
+            setup.step = Step::Launch;
         }
+    }
+
+    fn setup_launch_step(&mut self, ui: &mut egui::Ui) {
+        style::card(false, true).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                self.launch_option_ui(ui);
+            });
+        });
+        ui.add_space(16.0);
+        let label = if self.launch.is_set() {
+            "Continue"
+        } else {
+            "Skip for now"
+        };
+        style::centered_row(ui, BUTTON_PAIR, |ui| {
+            if ui.add(style::secondary_button("Back")).clicked()
+                && let Some(setup) = &mut self.setup
+            {
+                setup.step = Step::Game;
+            }
+            if ui.add(style::primary_button(label)).clicked()
+                && let Some(setup) = &mut self.setup
+            {
+                setup.step = Step::Import;
+            }
+        });
     }
 
     fn setup_import_step(&mut self, ui: &mut egui::Ui) {
