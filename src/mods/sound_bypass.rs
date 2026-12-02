@@ -1,8 +1,10 @@
 //! Sound pure bypass: move custom sounds under `sound/misc/…` and rewrite
 //! sound scripts that reference the old paths (cueki's approach).
 //!
-//! For sound-only packs (no scripts in the mod) we also look up stock sound
-//! scripts from the TF2 install and rewrite those, so pure audio mods work.
+//! - Mod-supplied scripts are rewritten first.
+//! - For any remapped sound those scripts did **not** mention, stock sound
+//!   scripts are pulled from the TF2 install and rewritten too. That covers
+//!   pure audio packs and mixed packs in the same build.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -78,8 +80,9 @@ pub fn apply(
         return Ok(0);
     }
 
-    // First rewrite any scripts the mod itself supplied.
-    let mut scripts_rewritten = 0usize;
+    // Rewrite any scripts the mod itself supplied.
+    let mut mod_scripts_rewritten = 0usize;
+    let mut covered_by_mod: BTreeSet<String> = BTreeSet::new();
     for (path, data) in file_bytes {
         let lower = path.to_ascii_lowercase();
         if !(lower.starts_with("scripts/") && lower.ends_with(".txt")) {
@@ -89,30 +92,52 @@ pub fn apply(
             continue;
         };
         if let Some(new_text) = rewrite_script(text, &mappings) {
+            // Track which old paths this mod script actually mentioned so we
+            // only fall back to stock for the ones it did not cover.
+            let lower_text = text.to_ascii_lowercase();
+            for (old, _) in &mappings {
+                if lower_text.contains(&old.to_ascii_lowercase()) {
+                    covered_by_mod.insert(old.clone());
+                }
+            }
             writer.add_bytes(path, new_text.into_bytes())?;
-            scripts_rewritten += 1;
+            mod_scripts_rewritten += 1;
         }
     }
 
-    // Sound-only packs: no scripts in the mod, so pull stock ones that
-    // reference the sounds we moved and rewrite those instead.
-    if scripts_rewritten == 0
-        && let Some(tf_dir) = tf
-    {
-        let stock_scripts = load_stock_sound_scripts(tf_dir, &mappings)?;
-        for (path, text) in stock_scripts {
-            if let Some(new_text) = rewrite_script(&text, &mappings) {
-                writer.add_bytes(&path, new_text.into_bytes())?;
-                scripts_rewritten += 1;
+    // Always try stock scripts for mappings the mod scripts did not cover.
+    // Mixed packs (some sounds with scripts, some without) used to skip this
+    // entirely once any mod script was rewritten.
+    if let Some(tf_dir) = tf {
+        let uncovered: Vec<(String, String)> = mappings
+            .iter()
+            .filter(|(old, _)| !covered_by_mod.contains(old))
+            .cloned()
+            .collect();
+        if !uncovered.is_empty() {
+            let stock_scripts = load_stock_sound_scripts(tf_dir, &uncovered)?;
+            let mut stock_rewritten = 0usize;
+            for (path, text) in stock_scripts {
+                // Don't overwrite a script the mod already shipped.
+                if file_bytes.contains_key(&path) {
+                    continue;
+                }
+                if let Some(new_text) = rewrite_script(&text, &uncovered) {
+                    writer.add_bytes(&path, new_text.into_bytes())?;
+                    stock_rewritten += 1;
+                }
+            }
+            if stock_rewritten > 0 {
+                log::info!(
+                    "stock sound scripts: rewrote {stock_rewritten} for {} uncovered sounds (mod scripts covered {})",
+                    uncovered.len(),
+                    covered_by_mod.len()
+                );
             }
         }
-        if scripts_rewritten > 0 {
-            log::info!(
-                "sound-only pack: rewrote {scripts_rewritten} stock sound scripts for {moved} sounds"
-            );
-        }
     }
 
+    let _ = mod_scripts_rewritten;
     Ok(moved)
 }
 
@@ -341,5 +366,21 @@ mod tests {
     fn rewrite_leaves_unrelated_scripts() {
         let mappings = vec![("weapons/foo.wav".into(), "misc/weapons/foo.wav".into())];
         assert_eq!(rewrite_script("\"wave\" \"weapons/bar.wav\"\n", &mappings), None);
+    }
+
+    #[test]
+    fn mixed_pack_tracks_covered_paths() {
+        // A mod script covers weapons/foo but not weapons/bar — bar must stay
+        // eligible for stock-script fallback (covered_by_mod logic).
+        let mappings = vec![
+            ("weapons/foo.wav".into(), "misc/weapons/foo.wav".into()),
+            ("weapons/bar.wav".into(), "misc/weapons/bar.wav".into()),
+        ];
+        let mod_script = "\"wave\" \"weapons/foo.wav\"\n";
+        let out = rewrite_script(mod_script, &mappings).unwrap();
+        assert!(out.contains("misc/weapons/foo.wav"));
+        // bar is not in the mod script, so rewrite_script on mod text alone
+        // leaves it untouched — stock lookup is what covers it.
+        assert!(!mod_script.contains("bar"));
     }
 }

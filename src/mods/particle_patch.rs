@@ -12,7 +12,10 @@
 //! longer matches a patched entry, which is why stock reads go through
 //! [`read_stock`].
 //!
-//! Files that don't fit stay only in the custom Apply VPK (existing behavior).
+//! Files that don't fit stay only in the custom Apply VPK (existing behaviour).
+//! Collection matching is by exact `.pcf` path against stock — the same rule
+//! cueki uses for in-place patches. Oversized replacements are still registered
+//! in the particle manifest and served from the custom VPK on casual.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};

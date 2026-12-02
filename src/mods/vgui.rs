@@ -39,19 +39,27 @@ pub fn material_key(vpk_path: &str) -> Option<String> {
 /// debug materials are dropped.
 pub fn wants(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    // Always keep skyboxes — cueki treats them specially; we at least never
-    // filter them out of the generic preload list.
+    // Skyboxes: cueki has a dedicated group; never filter them out.
     if k.starts_with("skybox/") {
         return true;
     }
-    // War-paint / cosmetic material trees (common prefixes used by stock paints).
-    if k.starts_with("models/player/items/")
-        || k.starts_with("models/weapons/c_models/")
-        || k.starts_with("models/workshop/player/items/")
-        || k.starts_with("models/workshop/weapons/")
+    // War paints / wear patterns (cueki VGUI_PRELOAD_GROUPS["warpaints"]).
+    if k.starts_with("patterns/")
+        || k.starts_with("models/weapons/c_models/weartest/")
+        || k.starts_with("models/weapons/stattrack/")
         || k.contains("/paintkit_")
         || k.contains("warpaint")
         || k.contains("paint_kit")
+        || is_weapon_paint_path(&k)
+    {
+        return true;
+    }
+    // Cosmetic / player-item materials often carry paint proxies.
+    if k.starts_with("models/player/items/")
+        || k.starts_with("models/workshop/player/items/")
+        || k.starts_with("models/workshop_partner/player/items/")
+        || k.starts_with("models/weapons/c_models/")
+        || k.starts_with("models/workshop/weapons/")
     {
         return true;
     }
@@ -62,6 +70,19 @@ pub fn wants(key: &str) -> bool {
         return false;
     }
     true
+}
+
+/// `models/<anything>/weapons/<anything>/p_*` — cueki warpaint include pattern.
+fn is_weapon_paint_path(k: &str) -> bool {
+    // models/.../weapons/.../p_...
+    let Some(rest) = k.strip_prefix("models/") else {
+        return false;
+    };
+    let Some(weapons_at) = rest.find("/weapons/") else {
+        return false;
+    };
+    let after = &rest[weapons_at + "/weapons/".len()..];
+    after.split('/').any(|seg| seg.starts_with("p_"))
 }
 
 /// Small stock catalog of skybox faces and common war-paint material stems.
@@ -110,11 +131,45 @@ fn stock_preload_keys() -> impl Iterator<Item = &'static str> {
         "skybox/sky_trainyard_01_rt",
         "skybox/sky_trainyard_01_ft",
         "skybox/sky_trainyard_01_bk",
+        "skybox/sky_badlands_01_up",
+        "skybox/sky_badlands_01_dn",
+        "skybox/sky_badlands_01_lf",
+        "skybox/sky_badlands_01_rt",
+        "skybox/sky_badlands_01_ft",
+        "skybox/sky_badlands_01_bk",
+        "skybox/sky_gravel_01_up",
+        "skybox/sky_gravel_01_dn",
+        "skybox/sky_gravel_01_lf",
+        "skybox/sky_gravel_01_rt",
+        "skybox/sky_gravel_01_ft",
+        "skybox/sky_gravel_01_bk",
+        "skybox/sky_halloween_01_up",
+        "skybox/sky_halloween_01_dn",
+        "skybox/sky_halloween_01_lf",
+        "skybox/sky_halloween_01_rt",
+        "skybox/sky_halloween_01_ft",
+        "skybox/sky_halloween_01_bk",
+        "skybox/sky_island_01_up",
+        "skybox/sky_island_01_dn",
+        "skybox/sky_island_01_lf",
+        "skybox/sky_island_01_rt",
+        "skybox/sky_island_01_ft",
+        "skybox/sky_island_01_bk",
     ];
     // Representative war-paint / cosmetic material stems. Full coverage still
     // depends on the pack shipping the VMTs; these ensure the most common
     // ones are referenced even when the pack is sparse.
+    // Cueki warpaint group: patterns/*, models/*weapons/*/p_*, weartest, stattrack.
+    // Plus common class item and c_model stems so sparse paint packs still preload.
     const WARPAINTS: &[&str] = &[
+        "patterns/paintkit_template",
+        "patterns/factory_new",
+        "patterns/minimal_wear",
+        "patterns/field_tested",
+        "patterns/well_worn",
+        "patterns/battle_scarred",
+        "models/weapons/c_models/weartest/weartest",
+        "models/weapons/stattrack/stattrack",
         "models/player/items/all_class/all_class_badge",
         "models/player/items/scout/scout_xms2013_s01",
         "models/player/items/soldier/soldier_xms2013_s01",
@@ -134,6 +189,11 @@ fn stock_preload_keys() -> impl Iterator<Item = &'static str> {
         "models/weapons/c_models/c_medigun/c_medigun",
         "models/weapons/c_models/c_sniperrifle/c_sniperrifle",
         "models/weapons/c_models/c_knife/c_knife",
+        "models/weapons/c_models/c_scattergun/c_scattergun",
+        "models/weapons/c_models/c_shotgun/c_shotgun",
+        "models/weapons/c_models/c_revolver/c_revolver",
+        "models/weapons/c_models/c_syringegun/c_syringegun",
+        "models/weapons/c_models/c_wrench/c_wrench",
     ];
     SKYBOXES.iter().chain(WARPAINTS.iter()).copied()
 }
@@ -242,6 +302,9 @@ mod tests {
     fn wants_keeps_skybox_and_warpaint() {
         assert!(wants("skybox/sky_tf2_01_up"));
         assert!(wants("models/player/items/scout/scout_xms2013_s01"));
+        assert!(wants("patterns/factory_new"));
+        assert!(wants("models/weapons/c_models/weartest/weartest"));
+        assert!(wants("models/workshop/weapons/c_models/c_pistol/p_paintkit"));
         assert!(!wants("console/background"));
         assert!(!wants("vgui/menus/some_menu"));
     }
