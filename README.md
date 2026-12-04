@@ -1,6 +1,6 @@
-<img src="assets/logo.svg" align="right" width="110" alt="Fastload logo">
-
-# Fastload
+<!-- The logo sits inside the heading, and the <br> makes the heading as tall
+as the logo, so GitHub's line under the title passes below the logo. -->
+<h1><img src="assets/logo.svg" align="right" width="80" alt="Fastload logo">Fastload<br>&nbsp;</h1>
 
 A mod manager and preloader for Team Fortress 2, in one small `.exe`.
 Nothing to install, no Python, no folder of extra files.
