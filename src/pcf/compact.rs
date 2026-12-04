@@ -308,9 +308,11 @@ fn unfold(nodes: &[Node], i: usize, path: &mut Vec<usize>, out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod test_level {
-    #![expect(
+    // `allow`, not `expect`: older clippy misreads the macro and warns,
+    // newer clippy doesn't, and an unmet `expect` fails the build.
+    #![allow(
         clippy::missing_const_for_thread_local,
-        reason = "the initializer is already const; clippy misreads the macro"
+        reason = "the initializer is already const; older clippy misreads the macro"
     )]
     use super::{Cell, Level};
 
