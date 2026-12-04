@@ -283,6 +283,55 @@ fn rejects_non_vpk_files() {
 }
 
 #[test]
+fn skips_paths_that_climb_out_of_the_folder() {
+    // A hand-made v1 VPK: one safe entry and one under `materials/../..`,
+    // which an import would otherwise write outside its staging folder.
+    let mut tree = Vec::new();
+    let entry = |tree: &mut Vec<u8>, dir: &str, data: &[u8], offset: u32| {
+        tree.extend_from_slice(dir.as_bytes());
+        tree.push(0);
+        tree.extend_from_slice(b"x\0");
+        tree.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        tree.extend_from_slice(&0u16.to_le_bytes()); // preload
+        tree.extend_from_slice(&EMBEDDED_ARCHIVE.to_le_bytes());
+        tree.extend_from_slice(&offset.to_le_bytes());
+        tree.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        tree.extend_from_slice(&ENTRY_TERMINATOR.to_le_bytes());
+        tree.push(0); // end of names
+    };
+    tree.extend_from_slice(b"vmt\0");
+    entry(&mut tree, "materials", b"safe", 0);
+    entry(&mut tree, "materials/../..", b"evil", 4);
+    tree.extend_from_slice(b"\0\0"); // end of directories, then extensions
+
+    let mut vpk = Vec::new();
+    vpk.extend_from_slice(&SIGNATURE.to_le_bytes());
+    vpk.extend_from_slice(&1u32.to_le_bytes());
+    vpk.extend_from_slice(&(tree.len() as u32).to_le_bytes());
+    vpk.extend_from_slice(&tree);
+    vpk.extend_from_slice(b"safeevil");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("climb.vpk");
+    fs::write(&path, vpk).unwrap();
+
+    let reader = VpkReader::open(&path).unwrap();
+    assert_eq!(reader.paths().collect::<Vec<_>>(), ["materials/x.vmt"]);
+    assert_eq!(reader.read("materials/x.vmt").unwrap(), b"safe");
+}
+
+#[test]
+fn refuses_a_tree_longer_than_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge.vpk");
+    let mut vpk = Vec::new();
+    vpk.extend_from_slice(&SIGNATURE.to_le_bytes());
+    vpk.extend_from_slice(&1u32.to_le_bytes());
+    vpk.extend_from_slice(&u32::MAX.to_le_bytes());
+    fs::write(&path, vpk).unwrap();
+    assert!(VpkReader::open(&path).is_err());
+}
+
+#[test]
 fn reads_version_1() {
     // Turn a v2 single-file VPK into v1: shorter header, no MD5 sections.
     let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,7 @@
 //! Named particle systems in a TF2 PCF. A child system is referenced by name
 //! across fragments, while operators and renderers keep fragment-local indices.
 mod binary;
+mod compact;
 
 use anyhow::{Context, Result, bail, ensure};
 use binary::{Link, Node, Value};
@@ -88,14 +89,17 @@ impl Fragment {
         })
     }
 
+    /// Whether TF2 builds the same effect from both. Element names the
+    /// engine never reads, default values, GUIDs and shared elements don't
+    /// count, so a compacted copy of an effect is the same as the original.
     pub(crate) fn same(&self, other: &Self) -> bool {
-        self.nodes.len() == other.nodes.len()
-            && self
-                .nodes
-                .iter()
-                .zip(&other.nodes)
-                .all(|(a, b)| a.kind == b.kind && a.name == b.name && a.attrs == b.attrs)
+        compact::meaning(&self.nodes, 0) == compact::meaning(&other.nodes, 0)
     }
+}
+
+/// The effects a PCF declares, lowercased, without reading the whole file.
+pub(crate) fn effect_names(bytes: &[u8]) -> Result<Vec<String>> {
+    binary::definition_names(bytes)
 }
 
 pub(crate) struct Collection {
@@ -238,6 +242,7 @@ impl Collection {
                 }
             }
         }
+        compact::compact(&mut nodes);
         binary::encode(self.version, &nodes)
     }
 }

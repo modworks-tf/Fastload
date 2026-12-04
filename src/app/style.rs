@@ -18,11 +18,18 @@ pub const TEXT_WEAK: Color32 = Color32::from_rgb(0x8A, 0x90, 0x9C);
 /// Applies the theme to every egui style (dark and light alike, so the
 /// look doesn't depend on the system theme).
 pub fn apply(ctx: &egui::Context) {
+    add_icon_font(ctx);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(10.0, 5.0);
         style.spacing.interact_size.y = 26.0;
         style.spacing.menu_margin = Margin::same(6);
+        // Scroll bars take their own space beside the content instead of
+        // floating over it (and over the buttons at the right of mod cards).
+        style.spacing.scroll = egui::style::ScrollStyle {
+            bar_inner_margin: 6.0,
+            ..egui::style::ScrollStyle::solid()
+        };
 
         use egui::{FontId, TextStyle};
         style
@@ -48,6 +55,12 @@ pub fn apply(ctx: &egui::Context) {
         v.window_stroke = Stroke::new(1.0, BORDER);
         v.window_corner_radius = CornerRadius::same(10);
         v.menu_corner_radius = CornerRadius::same(8);
+        v.popup_shadow = egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(120),
+        };
         v.extreme_bg_color = SIDEBAR;
         v.faint_bg_color = CARD;
         v.override_text_color = None;
@@ -174,11 +187,256 @@ pub fn centered_row<R>(
     .inner
 }
 
-/// Small drawn icons (egui's built-in fonts have no icon glyphs).
-#[derive(Clone, Copy)]
+/// Icons from Font Awesome Free (solid), in `assets/icons.ttf`. That file
+/// holds only these glyphs; `assets/subset_icons.py` rebuilds it when one is
+/// added. See AGENTS.md.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    /// folder-open
     Folder,
+    /// pen
     Pencil,
+    /// wrench: fixes in the right-click menu.
+    Wrench,
+    /// power-off: turning a mod on or off.
+    Power,
+    /// trash-can
+    Trash,
+    /// filter: the Filter button.
+    Funnel,
+    /// plus
+    Plus,
+    /// circle-notch, turned by [`spinner`].
+    Spinner,
+    /// check
+    Check,
+}
+
+impl Icon {
+    #[cfg(test)]
+    pub const ALL: [Icon; 9] = [
+        Icon::Folder,
+        Icon::Pencil,
+        Icon::Wrench,
+        Icon::Power,
+        Icon::Trash,
+        Icon::Funnel,
+        Icon::Plus,
+        Icon::Spinner,
+        Icon::Check,
+    ];
+
+    /// Its character in the icon font.
+    pub fn glyph(self) -> char {
+        match self {
+            Icon::Folder => '\u{f07c}',
+            Icon::Pencil => '\u{f304}',
+            Icon::Wrench => '\u{f0ad}',
+            Icon::Power => '\u{f011}',
+            Icon::Trash => '\u{f2ed}',
+            Icon::Funnel => '\u{f0b0}',
+            Icon::Plus => '+',
+            Icon::Spinner => '\u{f1ce}',
+            Icon::Check => '\u{f00c}',
+        }
+    }
+}
+
+/// The icon font, from Font Awesome Free.
+pub const ICON_FONT: &[u8] = include_bytes!("../../assets/icons.ttf");
+const ICON_FAMILY: &str = "icons";
+
+/// The font icons are drawn with, at `size` points.
+pub fn icon_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(ICON_FAMILY.into()))
+}
+
+/// Adds the icon font to egui's fonts.
+fn add_icon_font(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        ICON_FAMILY.to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(ICON_FONT)),
+    );
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(ICON_FAMILY.into()), vec![ICON_FAMILY.to_owned()]);
+    ctx.set_fonts(fonts);
+}
+
+/// A loading icon that turns, centred on `center`. Keeps the screen redrawing
+/// while it shows.
+pub fn spinner(ui: &egui::Ui, center: egui::Pos2, size: f32, color: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(Icon::Spinner.glyph().to_string(), icon_font(size), color);
+    let angle = (ui.input(|i| i.time) * std::f64::consts::TAU * 1.2 % std::f64::consts::TAU) as f32;
+    // Turns about its own middle.
+    let half = galley.size() / 2.0;
+    let rotated = egui::emath::Rot2::from_angle(angle) * half;
+    let shape = egui::epaint::TextShape::new(center - rotated, galley, color).with_angle(angle);
+    ui.painter().add(shape);
+    ui.ctx().request_repaint();
+}
+
+/// What the Apply button shows.
+pub enum ApplyState {
+    /// Changes to apply.
+    Ready,
+    /// Nothing new to apply; the hover text says what's in TF2.
+    Done(String),
+    /// Can't apply, and why ("Close TF2 to apply").
+    Blocked(&'static str),
+    /// Work is running: what the button says, and the whole description.
+    Busy(&'static str, String),
+}
+
+/// The sidebar's Apply button, the full width of the sidebar. It says when
+/// TF2 is up to date or why it can't apply, and turns a loading icon on its
+/// right while work runs.
+pub fn apply_button(ui: &mut egui::Ui, state: &ApplyState) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), 38.0);
+    let enabled = matches!(state, ApplyState::Ready);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let response = match state {
+        ApplyState::Ready => response
+            .on_hover_text("Build the mods that are on into one VPK in tf/custom")
+            .on_hover_cursor(egui::CursorIcon::PointingHand),
+        ApplyState::Done(what) => response.on_hover_text(format!(
+            "{what}. Nothing new to apply since the last Apply."
+        )),
+        ApplyState::Blocked(_) => response,
+        ApplyState::Busy(_, what) => response.on_hover_text(what.as_str()),
+    };
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let hovered = response.hovered() && enabled;
+    let (fill, stroke, text_color) = match state {
+        ApplyState::Ready if hovered => (
+            Color32::from_rgb(0x2E, 0xBA, 0xFF),
+            Stroke::NONE,
+            Color32::BLACK,
+        ),
+        ApplyState::Ready => (ACCENT, Stroke::NONE, Color32::BLACK),
+        ApplyState::Busy(..) => (
+            ACCENT.gamma_multiply(0.22),
+            Stroke::new(1.0, ACCENT.gamma_multiply(0.6)),
+            TEXT,
+        ),
+        ApplyState::Done(_) | ApplyState::Blocked(_) => {
+            (CARD, Stroke::new(1.0, BORDER), TEXT_WEAK)
+        }
+    };
+    let painter = ui.painter();
+    painter.rect(rect, 7.0, fill, stroke, StrokeKind::Inside);
+    let label = match state {
+        ApplyState::Ready => "Apply",
+        ApplyState::Done(_) => "Up to date",
+        ApplyState::Blocked(why) => why,
+        ApplyState::Busy(button, _) => button,
+    };
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(15.0),
+        text_color,
+    );
+    let icon_at = egui::pos2(rect.right() - 19.0, rect.center().y);
+    match state {
+        ApplyState::Busy(..) => spinner(ui, icon_at, 15.0, ACCENT),
+        ApplyState::Done(_) => paint_icon(
+            painter,
+            Icon::Check,
+            egui::Rect::from_center_size(icon_at, Vec2::splat(13.0)),
+            Color32::from_rgb(0x6C, 0xC9, 0x7E),
+        ),
+        _ => {}
+    }
+    response
+}
+
+/// A row in a menu: an icon, a label, and a highlight on hover, the full
+/// width of the menu. `color` tints both, for things like a red "Are you sure?".
+pub fn menu_item(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    text: &str,
+    color: Option<Color32>,
+) -> egui::Response {
+    let width = ui.available_width().max(160.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        if response.hovered() && enabled {
+            ui.painter().rect_filled(rect, 5.0, CARD_HOVER);
+        }
+        let color = match color {
+            _ if !enabled => TEXT_WEAK.gamma_multiply(0.6),
+            Some(color) => color,
+            None if response.hovered() => TEXT,
+            None => Color32::from_rgb(0xC9, 0xCD, 0xD4),
+        };
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 17.0, rect.center().y),
+            Vec2::splat(14.0),
+        );
+        paint_icon(ui.painter(), icon, icon_rect, color);
+        ui.painter().text(
+            egui::pos2(rect.left() + 34.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(14.0),
+            color,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A small grey heading over a group of menu rows.
+pub fn menu_heading(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(text).color(TEXT_WEAK).size(11.5).strong());
+    });
+}
+
+/// A thin line between groups of menu rows.
+pub fn menu_separator(ui: &mut egui::Ui) {
+    ui.add_space(3.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, BORDER));
+    ui.add_space(3.0);
+}
+
+/// A coloured chip that turns on and off, with a count after its label.
+pub fn toggle_chip(ui: &mut egui::Ui, text: &str, count: usize, color: Color32, on: bool) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let label = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), color);
+    let number = ui.painter().layout_no_wrap(count.to_string(), font, color.gamma_multiply(0.7));
+    let size = Vec2::new(label.size().x + number.size().x + 26.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (fill, stroke) = match (on, response.hovered()) {
+            (true, _) => (color.gamma_multiply(0.28), color.gamma_multiply(0.95)),
+            (false, true) => (color.gamma_multiply(0.14), color.gamma_multiply(0.6)),
+            (false, false) => (color.gamma_multiply(0.06), color.gamma_multiply(0.3)),
+        };
+        ui.painter().rect(rect, 13.0, fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
+        let y = rect.center().y;
+        let label_pos = egui::pos2(rect.left() + 11.0, y - label.size().y / 2.0);
+        let number_pos = egui::pos2(label_pos.x + label.size().x + 5.0, y - number.size().y / 2.0);
+        ui.painter().galley(label_pos, label, color);
+        ui.painter().galley(number_pos, number, color);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A button with an icon and an optional label, styled like other buttons.
@@ -225,34 +483,38 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, label: Option<&str>) -> egui::
     response
 }
 
-fn paint_icon(painter: &egui::Painter, icon: Icon, r: egui::Rect, color: Color32) {
-    let stroke = Stroke::new(1.4, color);
-    match icon {
-        Icon::Folder => {
-            // A tab on the top left, then the folder body.
-            let body = egui::Rect::from_min_max(
-                egui::pos2(r.left(), r.top() + 4.0),
-                egui::pos2(r.right(), r.bottom() - 1.0),
-            );
-            let tab = vec![
-                egui::pos2(r.left(), r.top() + 4.0),
-                egui::pos2(r.left(), r.top() + 1.5),
-                egui::pos2(r.left() + 5.0, r.top() + 1.5),
-                egui::pos2(r.left() + 6.5, r.top() + 4.0),
-            ];
-            painter.add(egui::Shape::line(tab, stroke));
-            painter.rect_stroke(body, 1.5, stroke, StrokeKind::Inside);
-        }
-        Icon::Pencil => {
-            // A diagonal body with a pointed tip at the bottom left.
-            let tip = egui::pos2(r.left() + 1.5, r.bottom() - 1.5);
-            let end = egui::pos2(r.right() - 1.5, r.top() + 1.5);
-            let dir = (end - tip).normalized();
-            let side = egui::vec2(-dir.y, dir.x) * 2.2;
-            let neck = tip + dir * 4.0;
-            let outline = vec![tip, neck + side, end + side, end - side, neck - side, tip];
-            painter.add(egui::Shape::line(outline, stroke));
-            painter.line_segment([neck + side, neck - side], stroke);
-        }
+/// Draws an icon centred in `r`, sized to fit it.
+pub fn paint_icon(painter: &egui::Painter, icon: Icon, r: egui::Rect, color: Color32) {
+    painter.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        icon.glyph(),
+        icon_font(r.height().min(r.width()) * 0.92),
+        color,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every icon has its glyph in the bundled subset of Font Awesome. When
+    /// one is missing, run `assets/subset_icons.py` with it added.
+    #[test]
+    fn the_icon_font_has_every_icon() {
+        let ctx = egui::Context::default();
+        add_icon_font(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.fonts_mut(|fonts| {
+                for icon in Icon::ALL {
+                    assert!(
+                        fonts.has_glyph(&icon_font(14.0), icon.glyph()),
+                        "{icon:?} isn't in assets/icons.ttf"
+                    );
+                }
+            });
+        });
+        // Nothing draws these, so egui wants them dropped on purpose.
+        output.textures_delta.clear();
     }
 }

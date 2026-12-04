@@ -92,7 +92,12 @@ impl log::Log for Logger {
     }
 }
 
-/// Starts collecting log lines, and logs panics before the app goes down.
+/// Starts collecting log lines, and handles crashes (panics).
+///
+/// A crash always saves the recent log to `crash.log`, developer mode or
+/// not. On a background thread that's all: the work waiting for it gets an
+/// error ([`crash_note`]) and Fastload keeps going. On the window's own
+/// thread Fastload can't, so it says so in a message box before closing.
 pub fn init() {
     if log::set_logger(logger()).is_ok() {
         log::set_max_level(log::LevelFilter::Debug);
@@ -101,9 +106,73 @@ pub fn init() {
     std::panic::set_hook(Box::new(move |info| {
         log::error!("crashed: {info}");
         log::logger().flush();
+        let saved = save_crash_log();
         default_hook(info);
+        if std::thread::current().name() == Some("main") {
+            crash_dialog(&info.to_string(), saved.as_deref());
+        }
     }));
     log::info!("Fastload v{} started", env!("CARGO_PKG_VERSION"));
+}
+
+/// Where a crash's log goes: next to the library folder, like `fastload.log`.
+pub fn crash_log_path() -> Option<PathBuf> {
+    let library = fastload::mods::Library::default_dir()?;
+    Some(file_path(&library).with_file_name("crash.log"))
+}
+
+/// Says that background work crashed and where the details are, for the
+/// message shown in its place.
+pub fn crash_note() -> String {
+    match crash_log_path() {
+        Some(path) => format!("Fastload hit a bug. The details are in {}", path.display()),
+        None => "Fastload hit a bug".to_owned(),
+    }
+}
+
+/// Writes the lines collected so far to `crash.log`. Never waits on a lock:
+/// the crash may have happened while the log held one.
+fn save_crash_log() -> Option<PathBuf> {
+    let path = crash_log_path()?;
+    let entries = logger().entries.try_lock().ok()?;
+    let mut text = format!("Fastload v{}\n", env!("CARGO_PKG_VERSION"));
+    for entry in entries.iter() {
+        text.push_str(&entry.line());
+        text.push('\n');
+    }
+    drop(entries);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(&path, text).ok()?;
+    Some(path)
+}
+
+/// Tells the user Fastload is about to close because of a crash. Shown
+/// once, from its own thread: a message box on the window's thread would
+/// pump that window's messages back into the code that just crashed.
+fn crash_dialog(what: &str, saved: Option<&Path>) {
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut text = format!("Fastload hit a bug and has to close.\n\n{what}");
+    if let Some(path) = saved {
+        text.push_str(&format!(
+            "\n\nWhat Fastload was doing is saved in {}. Your mods and TF2's files are safe: \
+             anything Fastload writes goes through a temporary file first.",
+            path.display()
+        ));
+    }
+    let _ = std::thread::spawn(move || {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Fastload crashed")
+            .set_description(text)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    })
+    .join();
 }
 
 /// Where the log file goes: next to the library folder.

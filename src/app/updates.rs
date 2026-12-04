@@ -50,7 +50,7 @@ impl FastloadApp {
             return;
         };
         let asked = *asked;
-        let Ok(result) = rx.try_recv() else { return };
+        let Some(result) = super::answer(rx) else { return };
         self.updates.running = None;
         self.updates.state = match result {
             Ok(Some(release)) => {

@@ -4,7 +4,7 @@
 use eframe::egui::{self, RichText};
 
 use super::style::{self, Icon, TEXT_WEAK};
-use super::{ERR_COLOR, FastloadApp, OK_COLOR, Page, capitalize};
+use super::{ERR_COLOR, FastloadApp, OK_COLOR, Page, ScanFor, capitalize};
 use fastload::mods;
 
 /// Width of the setup content column.
@@ -30,6 +30,18 @@ enum Step {
 }
 
 impl FastloadApp {
+    /// Takes the setup's tf/custom scan, if the setup is still showing.
+    pub(super) fn finish_setup_scan(&mut self, result: anyhow::Result<Vec<mods::Unmanaged>>) {
+        let Some(setup) = &mut self.setup else { return };
+        match result {
+            Ok(found) => setup.found = Some(found.into_iter().map(|f| (f, true)).collect()),
+            Err(e) => {
+                setup.scan_error = Some(format!("Couldn't look in tf/custom: {e:#}"));
+                setup.found = Some(Vec::new());
+            }
+        }
+    }
+
     /// Draws the setup screen until the user finishes or skips it.
     pub(super) fn setup_screen(&mut self, ui: &mut egui::Ui) {
         let Some(setup) = &self.setup else { return };
@@ -152,17 +164,19 @@ impl FastloadApp {
     }
 
     fn setup_import_step(&mut self, ui: &mut egui::Ui) {
-        // Scan tf/custom the first time this step shows.
-        if let (Some(setup), Ok(library), Some(install)) =
-            (&mut self.setup, &self.library, &self.install)
-            && setup.found.is_none()
-        {
-            match mods::scan_custom(&install.tf_dir, library) {
-                Ok(found) => setup.found = Some(found.into_iter().map(|f| (f, true)).collect()),
-                Err(e) => {
-                    setup.scan_error = Some(format!("Couldn't look in tf/custom: {e:#}"));
-                    setup.found = Some(Vec::new());
-                }
+        // Scan tf/custom, in the background, the first time this step shows.
+        if self.setup.as_ref().is_some_and(|s| s.found.is_none()) {
+            if !self.start_scan(ScanFor::Setup)
+                && let Some(setup) = &mut self.setup
+            {
+                setup.found = Some(Vec::new());
+            } else {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    ui.spinner();
+                    ui.label(RichText::new("Looking for mods in tf/custom…").color(TEXT_WEAK));
+                });
+                return;
             }
         }
         let Some(setup) = &mut self.setup else { return };

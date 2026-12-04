@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use md5::{Digest, Md5};
@@ -16,7 +17,9 @@ pub const DEFAULT_ARCHIVE_SIZE: u64 = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 enum Source {
-    Bytes(Vec<u8>),
+    /// Shared, so the same bytes can go in under several paths, or be read
+    /// elsewhere while waiting to be written, without a copy.
+    Bytes(Arc<Vec<u8>>),
     File(PathBuf),
 }
 
@@ -84,9 +87,20 @@ impl VpkWriter {
         normalize_path(path).is_ok_and(|p| self.files.contains_key(&p))
     }
 
+    /// Takes a file out again. Returns `true` if it was there.
+    pub fn remove(&mut self, path: &str) -> bool {
+        normalize_path(path).is_ok_and(|p| self.files.remove(&p).is_some())
+    }
+
     /// Adds a file from memory. Returns `true` if it replaced an earlier one.
     pub fn add_bytes(&mut self, vpk_path: &str, data: impl Into<Vec<u8>>) -> Result<bool> {
-        self.insert(vpk_path, Source::Bytes(data.into()))
+        self.insert(vpk_path, Source::Bytes(Arc::new(data.into())))
+    }
+
+    /// Adds a file from memory that's shared with the caller, without
+    /// copying it. Returns `true` if it replaced an earlier one.
+    pub fn add_shared(&mut self, vpk_path: &str, data: Arc<Vec<u8>>) -> Result<bool> {
+        self.insert(vpk_path, Source::Bytes(data))
     }
 
     /// Adds a file from disk. Returns `true` if it replaced an earlier one.

@@ -52,10 +52,24 @@ impl LaunchView {
         self.checking = Some(rx);
     }
 
-    fn poll(&mut self) {
+    /// Whether a check is running.
+    pub fn is_checking(&self) -> bool {
+        self.checking.is_some()
+    }
+
+    /// Collects finished work. True when a check just finished.
+    pub fn poll(&mut self) -> bool {
+        let mut checked = false;
         if let Some(rx) = &self.checking
-            && let Ok(state) = rx.try_recv()
+            && let Some(state) = match rx.try_recv() {
+                Ok(state) => Some(state),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(LaunchState::Unknown(super::logs::crash_note()))
+                }
+            }
         {
+            checked = true;
             if let LaunchState::Unknown(why) = &state {
                 log::warn!("couldn't check TF2's launch options: {why}");
             }
@@ -63,7 +77,7 @@ impl LaunchView {
             self.checking = None;
         }
         if let Some((rx, started)) = &self.adding
-            && let Ok(result) = rx.try_recv()
+            && let Some(result) = super::answer(rx)
         {
             log::debug!("Do it for me finished in {:.2?}", started.elapsed());
             self.outcome = Some(match result {
@@ -83,6 +97,7 @@ impl LaunchView {
             });
             self.adding = None;
         }
+        checked
     }
 }
 

@@ -46,10 +46,32 @@ pub struct Unmanaged {
     pub is_vpk: bool,
 }
 
+/// The names and sources of every mod in a library, so a scan can tell new
+/// mods from ones already added. A snapshot, so the scan can run on another
+/// thread while the library changes.
+#[derive(Debug, Clone, Default)]
+pub struct KnownMods(Vec<(String, String)>);
+
+impl Library {
+    pub fn known_mods(&self) -> KnownMods {
+        KnownMods(
+            self.all_mods()
+                .map(|m| (m.name.clone(), m.source.clone()))
+                .collect(),
+        )
+    }
+}
+
 /// Lists folders and VPKs in `tf_dir/custom` that contain TF2 content and
 /// don't match a mod in the library (by name, or by the file or folder name
 /// it was added from).
 pub fn scan_custom(tf_dir: &Path, library: &Library) -> Result<Vec<Unmanaged>> {
+    scan_custom_with(tf_dir, &library.known_mods())
+}
+
+/// [`scan_custom`] against a snapshot of the library. It reads every mod
+/// folder in `tf/custom`, so run it off the UI thread.
+pub fn scan_custom_with(tf_dir: &Path, known: &KnownMods) -> Result<Vec<Unmanaged>> {
     let custom = tf_dir.join("custom");
     let mut entries: Vec<PathBuf> = match fs::read_dir(&custom) {
         Ok(entries) => entries.flatten().map(|e| e.path()).collect(),
@@ -59,10 +81,9 @@ pub fn scan_custom(tf_dir: &Path, library: &Library) -> Result<Vec<Unmanaged>> {
     entries.sort();
 
     let known = |name: &str, file_name: &str| {
-        library
-            .mods()
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(name) || m.source.eq_ignore_ascii_case(file_name))
+        known.0.iter().any(|(mod_name, source)| {
+            mod_name.eq_ignore_ascii_case(name) || source.eq_ignore_ascii_case(file_name)
+        })
     };
 
     let mut found = Vec::new();
@@ -107,20 +128,21 @@ fn is_hud_path(path: &str) -> bool {
 fn folder_has_content(dir: &Path) -> Result<bool> {
     let mut roots = Vec::new();
     find_content_roots(dir, MAX_DEPTH, &mut roots)?;
+    // A HUD anywhere means it's left alone. Otherwise only real files count:
+    // TF2's own custom/workshop folder, for example, holds nothing but a
+    // generated sound/sound.cache.
+    let mut has_files = false;
     for root in &roots {
-        if walk_files(root)?.iter().any(|(path, _)| is_hud_path(path)) {
-            return Ok(false);
+        for (path, _) in walk_files(root)? {
+            if is_hud_path(&path) {
+                return Ok(false);
+            }
+            has_files |=
+                path.split('/').next().is_some_and(is_root_folder) && !path.ends_with(".cache");
         }
     }
-    // Only real files count. TF2's own custom/workshop folder, for example,
-    // holds nothing but a generated sound/sound.cache.
-    for root in &roots {
-        let has_files = walk_files(root)?.iter().any(|(path, _)| {
-            path.split('/').next().is_some_and(is_root_folder) && !path.ends_with(".cache")
-        });
-        if has_files {
-            return Ok(true);
-        }
+    if has_files {
+        return Ok(true);
     }
     let mut vpks = Vec::new();
     find_vpks(dir, MAX_DEPTH, &mut vpks)?;

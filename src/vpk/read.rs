@@ -70,6 +70,14 @@ impl VpkReader {
             _ => bail!("unsupported VPK version {version} in {}", path.display()),
         };
 
+        // A damaged header can claim a tree of gigabytes; don't allocate
+        // more than the file holds.
+        let file_len = file.metadata().map_or(u64::MAX, |m| m.len());
+        ensure!(
+            u64::from(tree_len) <= file_len,
+            "truncated VPK directory tree in {}",
+            path.display()
+        );
         let mut tree = vec![0u8; tree_len as usize];
         file.read_exact(&mut tree)
             .context("truncated VPK directory tree")?;
@@ -124,6 +132,18 @@ impl VpkReader {
         let entry = self
             .get(path)
             .with_context(|| format!("{path} is not in the VPK"))?;
+        let data = self.read_unchecked(path, entry)?;
+        let crc = crc32fast::hash(&data);
+        ensure!(
+            crc == entry.crc,
+            "{path} is corrupt (CRC {crc:#010x}, expected {:#010x})",
+            entry.crc
+        );
+        Ok(data)
+    }
+
+    /// Reads an entry's bytes as they are, without checking its CRC.
+    pub fn read_unchecked(&self, path: &str, entry: &Entry) -> Result<Vec<u8>> {
         let mut data = Vec::with_capacity(entry.size() as usize);
         data.extend_from_slice(&entry.preload);
 
@@ -137,13 +157,6 @@ impl VpkReader {
             file.read_exact(&mut data[start..])
                 .with_context(|| format!("{} ends before {path}'s data", source.display()))?;
         }
-
-        let crc = crc32fast::hash(&data);
-        ensure!(
-            crc == entry.crc,
-            "{path} is corrupt (CRC {crc:#010x}, expected {:#010x})",
-            entry.crc
-        );
         Ok(data)
     }
 
@@ -265,8 +278,14 @@ fn parse_tree(tree: &[u8]) -> Result<BTreeMap<String, Entry>> {
                     "missing entry terminator"
                 );
                 let preload = cursor.take(preload_len.into())?.to_vec();
-                // Lowercased so lookups through `get` always match.
-                let path = join_path(&dir, &name, &ext).to_ascii_lowercase();
+                // Normalized (lowercase) so lookups through `get` always
+                // match. A path with `..` or an empty part could point
+                // outside the folder it's extracted to, so it's skipped.
+                let joined = join_path(&dir, &name, &ext);
+                let Ok(path) = normalize_path(&joined) else {
+                    log::warn!("skipping unsafe path {joined:?} in a VPK");
+                    continue;
+                };
                 entries.insert(
                     path,
                     Entry {

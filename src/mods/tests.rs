@@ -209,7 +209,7 @@ fn adding_a_mod_again_updates_it_in_place() {
     import(&mut library, &v1);
     import(&mut library, &other);
     library.set_enabled("hats", false).unwrap();
-    library.mark_built(&library.build_plan()).unwrap();
+    library.mark_built(&library.build_plan(), true).unwrap();
     let before = library.get("hats").unwrap().clone();
 
     let v2 = dir.path().join("v2").join("hats"); // name matches case-insensitively
@@ -239,15 +239,56 @@ fn order_switches_and_removal_persist() {
 
     library.move_to("one", 0).unwrap();
     library.set_enabled("two", false).unwrap();
-    library.rename("three", "  Third  ").unwrap();
-    library.remove("three").ok();
+    let third = library.rename("three", "  Third  ").unwrap();
+    assert_eq!(third, "third");
+    library.remove(&third).unwrap();
     assert_eq!(names(&library), ["One", "Two"]);
-    assert!(!library.mod_dir("three").exists());
+    assert!(!library.mod_dir("third").exists());
     assert!(library.rename("one", "   ").is_err());
 
     let reopened = Library::open(library.root()).unwrap();
     assert_eq!(names(&reopened), ["One", "Two"]);
     assert!(!reopened.get("two").unwrap().enabled);
+}
+
+#[test]
+fn renaming_a_mod_renames_its_folder() {
+    let (dir, mut library) = new_library();
+    for name in ["Hats", "Old Name"] {
+        let src = dir.path().join(name);
+        write(&src, "materials/models/a.vmt", name);
+        import(&mut library, &src);
+    }
+    library.create_profile("Spy").unwrap();
+    library.add_from_profiles(&["old-name".to_owned()]).unwrap();
+    library.switch_profile("Main").unwrap();
+    library.set_enabled("old-name", false).unwrap();
+    let plan = library.build_plan();
+    library.mark_built(&plan, true).unwrap();
+
+    let id = library.rename("old-name", "Spy Knife: v2").unwrap();
+    assert_eq!(id, "spy-knife-v2");
+    assert!(library.mod_dir(&id).join("materials/models/a.vmt").is_file());
+    assert!(!library.mod_dir("old-name").exists());
+    assert_eq!(library.get(&id).unwrap().name, "Spy Knife: v2");
+    assert!(!library.get(&id).unwrap().enabled, "keeps its on/off state");
+    assert!(!library.needs_build(), "the build is the same under the new id");
+    // Another profile that has it follows it too.
+    assert_eq!(library.other_profiles_with(&id), ["Spy"]);
+
+    // A name that fits the folder already leaves it alone, and a name
+    // another mod's folder has gets a number.
+    assert_eq!(library.rename(&id, "spy knife v2").unwrap(), "spy-knife-v2");
+    assert_eq!(library.rename(&id, "Hats").unwrap(), "hats-2");
+
+    let reopened = Library::open(library.root()).unwrap();
+    assert_eq!(reopened.get("hats-2").unwrap().name, "Hats");
+    let mut reopened = reopened;
+    reopened.switch_profile("Spy").unwrap();
+    assert_eq!(
+        reopened.mods().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["hats-2"]
+    );
 }
 
 #[test]
@@ -329,7 +370,7 @@ fn builds_turned_on_mods_into_one_vpk() {
     assert!(library.needs_build());
     let plan = library.build_plan();
     let report = plan.run(&tf).unwrap();
-    library.mark_built(&plan).unwrap();
+    library.mark_built(&plan, true).unwrap();
     assert_eq!(report.mods, 2);
     assert_eq!(report.overridden, 1);
     assert_eq!(report.bytes, 14);
@@ -710,6 +751,7 @@ fn fixes_remove_and_unnest_files() {
         label: "Fix".into(),
         action,
         files: files.iter().map(|f| f.to_string()).collect(),
+        edits: Vec::new(),
     };
 
     let changed = library
@@ -733,4 +775,319 @@ fn fixes_remove_and_unnest_files() {
     let all = ["materials/models/a.vmt", "sound/c.wav", "sound/d.wav"];
     assert!(library.fix(&id, &fix(FixAction::Remove, &all)).is_err());
     assert_eq!(library.get(&id).unwrap().files, 3);
+
+    // Taking a missing texture out of a material keeps its byte order mark.
+    let vmt = mod_dir.join("materials/models/a.vmt");
+    fs::write(
+        &vmt,
+        "\u{feff}\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"a/b\"\n\t\"$bumpmap\" \"gone\"\n}\n",
+    )
+    .unwrap();
+    let edit = crate::check::vmt::TextureEdit {
+        param: "$bumpmap".into(),
+        texture: "gone".into(),
+        to: None,
+    };
+    let mut take_out = fix(FixAction::MissingTextures, &["materials/models/a.vmt"]);
+    take_out.edits = vec![("materials/models/a.vmt".into(), edit)];
+    assert_eq!(library.fix(&id, &take_out).unwrap(), 1);
+    assert_eq!(
+        fs::read_to_string(&vmt).unwrap(),
+        "\u{feff}\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"a/b\"\n}\n"
+    );
+    // Done already: nothing changes.
+    assert_eq!(library.fix(&id, &take_out).unwrap(), 0);
+}
+
+/// TF2's VMT for one face of a sky.
+fn stock_sky_vmt(sky: &str, face: &str) -> String {
+    format!(
+        "\"Sky\"\n{{\n\t\"$hdrbasetexture\" \"skybox/{sky}{face}\"\n\t\"$nofog\" \"1\"\n\t\"$basetexture\" \"skybox/{sky}{face}\"\n\t\"%keywords\" \"tf\"\n}}\n"
+    )
+}
+
+#[test]
+fn skybox_mods_can_replace_every_sky() {
+    let (dir, mut library) = new_library();
+    let tf = fake_tf_dir(dir.path());
+    let mut stock = VpkWriter::new();
+    for sky in ["sky_a", "sky_a_hdr", "sky_b", "sky_b_hdr"] {
+        for face in ["up", "dn", "lf", "rt", "ft", "bk"] {
+            stock
+                .add_bytes(
+                    &format!("materials/skybox/{sky}{face}.vmt"),
+                    stock_sky_vmt(sky, face),
+                )
+                .unwrap();
+        }
+    }
+    stock
+        .add_bytes("materials/skybox/cloud001a.vmt", "\"UnlitGeneric\" {}")
+        .unwrap();
+    stock.write_split(tf.join("tf2_misc_dir.vpk"), 1 << 20).unwrap();
+
+    // A sky_a mod with every face's texture but dn's.
+    let night = dir.path().join("Night Sky");
+    for face in ["up", "lf", "rt", "ft", "bk"] {
+        write(&night, &format!("materials/skybox/sky_a{face}.vtf"), "vtf");
+    }
+    import(&mut library, &night);
+    assert!(library.skybox_everywhere(), "on by default");
+
+    let output = || VpkReader::open(tf.join("custom").join(OUTPUT_NAME)).unwrap();
+    let text = |vpk: &VpkReader, path: &str| String::from_utf8(vpk.read(path).unwrap()).unwrap();
+
+    let report = library.build_plan().run(&tf).unwrap();
+    assert_eq!(report.sky_everywhere.as_deref(), Some("sky_a"));
+    let vpk = output();
+    // Every sky's faces, HDR ones too, show sky_a's.
+    for sky in ["sky_a", "sky_a_hdr", "sky_b", "sky_b_hdr"] {
+        assert!(
+            text(&vpk, &format!("materials/skybox/{sky}up.vmt"))
+                .contains("\"console/skybox/sky_aup\""),
+            "{sky}"
+        );
+    }
+    // dn isn't in the mod, so every sky gets TF2's own sky_a dn.
+    assert!(text(&vpk, "materials/skybox/sky_bdn.vmt").contains("\"skybox/sky_adn\""));
+    // Skybox props stay as they are.
+    assert!(!vpk.contains("materials/skybox/cloud001a.vmt"));
+
+    // Off: only sky_a changes, plus its HDR faces.
+    library.mark_built(&library.build_plan(), true).unwrap();
+    library.set_skybox_everywhere(false).unwrap();
+    assert!(library.needs_build(), "the setting changes what Apply makes");
+    let report = library.build_plan().run(&tf).unwrap();
+    assert_eq!(report.sky_everywhere, None);
+    let vpk = output();
+    assert!(text(&vpk, "materials/skybox/sky_a_hdrup.vmt").contains("console/skybox/sky_aup"));
+    assert!(!vpk.contains("materials/skybox/sky_bup.vmt"));
+    assert!(!vpk.contains("materials/skybox/sky_b_hdrup.vmt"));
+
+    // The setting is saved with the library.
+    let reopened = Library::open(library.root()).unwrap();
+    assert!(!reopened.skybox_everywhere());
+}
+
+#[test]
+fn notices_tf2_updates_since_the_last_apply() {
+    let (dir, mut library) = new_library();
+    let tf = fake_tf_dir(dir.path());
+    let mut stock = VpkWriter::new();
+    stock.add_bytes("scripts/game_sounds.txt", "v1").unwrap();
+    stock.write_split(tf.join("tf2_misc_dir.vpk"), 1 << 20).unwrap();
+    let mods = dir.path().join("Mod");
+    write(&mods, "materials/x.vmt", "x");
+    import(&mut library, &mods);
+
+    // Nothing applied yet: nothing to compare with.
+    let files = check_tf2_files(&tf, library.built_for_tf2(), true).unwrap();
+    assert!(!files.updated);
+    assert_eq!(files.gameinfo, Some(gameinfo::State::Stock));
+
+    let plan = library.build_plan();
+    let report = plan.run(&tf).unwrap();
+    library.mark_built(&plan, true).unwrap();
+    library.note_tf2_version(report.tf2_version).unwrap();
+    let files = check_tf2_files(&tf, library.built_for_tf2(), true).unwrap();
+    assert!(!files.updated);
+    assert_eq!(files.gameinfo, Some(gameinfo::State::Patched));
+    assert!(files.reverted.is_empty());
+
+    // A TF2 update rewrites tf2_misc_dir.vpk.
+    let mut update = VpkWriter::new();
+    update.add_bytes("scripts/game_sounds.txt", "v2, longer").unwrap();
+    update.write_split(tf.join("tf2_misc_dir.vpk"), 1 << 20).unwrap();
+    let reopened = Library::open(library.root()).unwrap();
+    assert!(check_tf2_files(&tf, reopened.built_for_tf2(), true).unwrap().updated);
+}
+
+#[test]
+fn competitive_mode_keeps_only_allowed_mods_and_puts_tf2_back() {
+    let (dir, mut library) = new_library();
+    let tf = fake_tf_dir(dir.path());
+    let mut stock = VpkWriter::new();
+    stock.add_bytes("scripts/game_sounds.txt", "v1").unwrap();
+    stock.write_split(tf.join("tf2_misc_dir.vpk"), 1 << 20).unwrap();
+
+    let hitsound = dir.path().join("Hitsound");
+    write(&hitsound, "sound/ui/hitsound.wav", "ding");
+    let skin = dir.path().join("Skin");
+    write(&skin, "models/player/scout.mdl", "model");
+    write(&skin, "materials/models/player/scout/scout_red.vmt", "skin");
+    let hitsound = import(&mut library, &hitsound)[0].clone();
+    let skin = import(&mut library, &skin)[0].clone();
+    assert!(library.get(&hitsound).unwrap().kept_in_competitive());
+    assert!(!library.get(&skin).unwrap().kept_in_competitive());
+
+    // A casual Apply first: gameinfo.txt and the loose include models change.
+    let plan = library.build_plan();
+    plan.run(&tf).unwrap();
+    library.mark_built(&plan, true).unwrap();
+    assert_eq!(gameinfo::state(&tf).unwrap(), gameinfo::State::Patched);
+    assert!(!library.applied_competitive());
+
+    library.set_competitive(true).unwrap();
+    assert!(library.needs_build(), "the switch takes effect on Apply");
+    let plan = library.build_plan();
+    let report = plan.run(&tf).unwrap();
+    library.mark_built(&plan, true).unwrap();
+    assert!(library.applied_competitive());
+    assert_eq!(report.mods, 1);
+    assert!(report.competitive.as_ref().unwrap().gameinfo);
+    assert_eq!(gameinfo::state(&tf).unwrap(), gameinfo::State::Stock);
+    assert!(!tf.join("models/fastload/precache.mdl").exists());
+
+    let vpk = VpkReader::open(tf.join("custom").join(OUTPUT_NAME)).unwrap();
+    assert!(vpk.contains("sound/ui/hitsound.wav"));
+    assert!(!vpk.contains("models/player/scout.mdl"));
+    assert!(!vpk.contains(autoload::CFG), "no preload, which bypasses sv_pure");
+    // Nothing Steam could put back, and no update to apply for.
+    let files = check_tf2_files(&tf, library.built_for_tf2(), false).unwrap();
+    assert!(files.reverted.is_empty() && !files.updated);
+
+    // The mods' own switches were never touched.
+    assert!(library.get(&skin).unwrap().enabled);
+    // Choosing to keep a mod overrides the guess.
+    library.keep_in_competitive(&skin, Some(true)).unwrap();
+    library.keep_in_competitive(&hitsound, Some(false)).unwrap();
+    assert!(library.needs_build());
+    let plan = library.build_plan();
+    plan.run(&tf).unwrap();
+    let vpk = VpkReader::open(tf.join("custom").join(OUTPUT_NAME)).unwrap();
+    assert!(vpk.contains("models/player/scout.mdl"));
+    assert!(!vpk.contains("sound/ui/hitsound.wav"));
+
+    // Off again: everything is back for casual, and it's all saved.
+    library.set_competitive(false).unwrap();
+    let reopened = Library::open(library.root()).unwrap();
+    assert!(!reopened.competitive());
+    assert_eq!(reopened.get(&skin).unwrap().competitive, Some(true));
+    reopened.build_plan().run(&tf).unwrap();
+    assert_eq!(gameinfo::state(&tf).unwrap(), gameinfo::State::Patched);
+}
+
+#[test]
+fn leagues_allow_huds_crosshairs_and_hitsounds() {
+    assert!(allowed_by_leagues(&[Kind::Hitsounds]));
+    assert!(allowed_by_leagues(&[Kind::Crosshairs, Kind::Hud]));
+    assert!(!allowed_by_leagues(&[Kind::Hitsounds, Kind::Sounds]));
+    assert!(!allowed_by_leagues(&[Kind::Textures]));
+    assert!(!allowed_by_leagues(&[]));
+}
+
+#[test]
+fn each_profile_has_its_own_mods() {
+    let (dir, mut library) = new_library();
+    let add = |library: &mut Library, name: &str| {
+        let path = dir.path().join(name);
+        write(&path, &format!("materials/{name}.vmt"), name);
+        import(library, &path)[0].clone()
+    };
+    let sniper = add(&mut library, "Sniper");
+    let shared = add(&mut library, "Shared");
+    assert_eq!(library.active_profile(), "Main");
+    assert_eq!(names(&library), ["Shared", "Sniper"]);
+
+    // A new profile starts empty, and mods come in from another one.
+    library.create_profile(" Spy ").unwrap();
+    assert_eq!(library.active_profile(), "Spy");
+    assert!(library.mods().is_empty());
+    assert!(library.create_profile("spy").is_err(), "names are unique");
+    assert!(library.create_profile("  ").is_err());
+    assert_eq!(library.add_from_profiles(std::slice::from_ref(&shared)).unwrap(), 1);
+    let spy = add(&mut library, "Spy watch");
+    assert_eq!(names(&library), ["Spy watch", "Shared"]);
+    library.set_enabled(&shared, false).unwrap();
+
+    // Each keeps its own list, order and switches.
+    library.switch_profile("Main").unwrap();
+    assert_eq!(names(&library), ["Shared", "Sniper"]);
+    assert!(library.mods().iter().all(|m| m.enabled));
+    assert_eq!(library.other_profiles_with(&shared), ["Spy"]);
+    assert_eq!(library.all_mods().count(), 3);
+    assert!(library.get(&spy).is_some());
+    // Only Main has Sniper, so removing it deletes it.
+    library.remove(&sniper).unwrap();
+    assert!(!library.mod_dir(&sniper).exists());
+    // Spy still has Shared, so removing it here keeps its files.
+    library.remove(&shared).unwrap();
+    assert!(library.mod_dir(&shared).exists());
+    assert!(library.mods().is_empty());
+
+    // Adding a mod another profile has brings it in, not a copy.
+    let again = add(&mut library, "Spy watch");
+    assert_eq!(again, spy);
+    assert_eq!(library.all_mods().count(), 2);
+
+    library.rename_profile("Spy", "Spy mods").unwrap();
+    assert!(library.rename_profile("Spy mods", "MAIN").is_err());
+    let reopened = Library::open(library.root()).unwrap();
+    assert_eq!(reopened.active_profile(), "Main");
+    assert_eq!(names(&reopened), ["Spy watch"]);
+    assert_eq!(reopened.profile_mods("Spy mods").len(), 2);
+
+    // Deleting a profile deletes the mods only it had.
+    library.switch_profile("Spy mods").unwrap();
+    assert_eq!(names(&library), ["Spy watch", "Shared"]);
+    assert!(!library.get(&shared).unwrap().enabled);
+    assert_eq!(library.mods_only_in("Spy mods").len(), 1);
+    assert_eq!(library.delete_profile("Spy mods").unwrap(), 1);
+    assert_eq!(library.active_profile(), "Main");
+    assert!(!library.mod_dir(&shared).exists());
+    assert_eq!(names(&library), ["Spy watch"]);
+    assert!(library.delete_profile("Main").is_err(), "one profile always stays");
+}
+
+#[test]
+fn old_libraries_get_a_profile_with_every_mod() {
+    let (dir, mut library) = new_library();
+    let path = dir.path().join("A");
+    write(&path, "materials/a.vmt", "a");
+    import(&mut library, &path);
+    // As saved before profiles existed.
+    let file = library.root().join("library.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("profiles");
+    json.as_object_mut().unwrap().remove("active_profile");
+    fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let reopened = Library::open(library.root()).unwrap();
+    assert_eq!(reopened.active_profile(), "Main");
+    assert_eq!(names(&reopened), ["A"]);
+}
+
+#[test]
+fn notices_when_the_vpk_is_deleted() {
+    let (dir, mut library) = new_library();
+    let tf = fake_tf_dir(dir.path());
+    let mut stock = VpkWriter::new();
+    stock.add_bytes("scripts/game_sounds.txt", "v1").unwrap();
+    stock.write_split(tf.join("tf2_misc_dir.vpk"), 1 << 20).unwrap();
+    let path = dir.path().join("Mod");
+    write(&path, "materials/x.vmt", "x");
+    import(&mut library, &path);
+
+    let plan = library.build_plan();
+    let report = plan.run(&tf).unwrap();
+    library.mark_built(&plan, !report.removed).unwrap();
+    assert!(!library.vpk_missing(&tf));
+
+    fs::remove_file(tf.join("custom/_fastload_000.vpk")).unwrap();
+    assert!(library.vpk_missing(&tf));
+    assert!(Library::open(library.root()).unwrap().vpk_missing(&tf), "saved");
+    // Libraries from before Fastload kept track notice too.
+    let file = library.root().join("library.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("wrote_vpk").unwrap();
+    fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(Library::open(library.root()).unwrap().vpk_missing(&tf), "inferred");
+
+    // An Apply with nothing on leaves no VPK, and that's expected.
+    library.set_enabled(&library.mods()[0].id.clone(), false).unwrap();
+    let plan = library.build_plan();
+    let report = plan.run(&tf).unwrap();
+    library.mark_built(&plan, !report.removed).unwrap();
+    assert!(report.removed);
+    assert!(!library.vpk_missing(&tf));
 }

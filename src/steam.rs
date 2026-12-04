@@ -175,28 +175,43 @@ pub fn add_option(option: &str, backup_dir: &Path) -> Result<Added> {
         log::debug!("Steam closed after {:.1?}", started.elapsed());
     }
 
-    let text = fs::read_to_string(&config)
-        .with_context(|| format!("couldn't read {}", config.display()))?;
-    if let Some(updated) = with_option(&text, option)? {
-        fs::create_dir_all(backup_dir)?;
-        let backup = backup_dir.join("localconfig.vdf");
-        fs::write(&backup, &text)
-            .with_context(|| format!("couldn't back up Steam's settings to {}", backup.display()))?;
-        let temp = config.with_extension("vdf.fastload-tmp");
-        fs::write(&temp, updated).with_context(|| format!("couldn't write {}", temp.display()))?;
-        fs::rename(&temp, &config)
-            .with_context(|| format!("couldn't replace {}", config.display()))?;
-        log::info!("added {option} to TF2's launch options in {}", config.display());
-    }
+    let edited = edit_config(&config, option, backup_dir);
 
+    // Start Steam again even if the edit failed: Fastload closed it.
     if was_running {
-        Command::new(steam_exe(&steam))
-            .spawn()
-            .context("changed the launch options, but couldn't start Steam again")?;
+        let started = Command::new(steam_exe(&steam)).spawn();
+        match (&edited, started) {
+            (_, Ok(_)) => {}
+            (Ok(()), Err(e)) => {
+                return Err(e)
+                    .context("changed the launch options, but couldn't start Steam again");
+            }
+            (Err(_), Err(e)) => log::error!("couldn't start Steam again: {e}"),
+        }
     }
+    edited?;
     Ok(Added {
         restarted_steam: was_running,
     })
+}
+
+/// Adds `option` to the launch options in `config`, keeping a copy of the
+/// old file in `backup_dir`. Steam must be closed.
+fn edit_config(config: &Path, option: &str, backup_dir: &Path) -> Result<()> {
+    let text = fs::read_to_string(config)
+        .with_context(|| format!("couldn't read {}", config.display()))?;
+    let Some(updated) = with_option(&text, option)? else {
+        return Ok(());
+    };
+    fs::create_dir_all(backup_dir)?;
+    let backup = backup_dir.join("localconfig.vdf");
+    fs::write(&backup, &text)
+        .with_context(|| format!("couldn't back up Steam's settings to {}", backup.display()))?;
+    let temp = config.with_extension("vdf.fastload-tmp");
+    fs::write(&temp, updated).with_context(|| format!("couldn't write {}", temp.display()))?;
+    fs::rename(&temp, config).with_context(|| format!("couldn't replace {}", config.display()))?;
+    log::info!("added {option} to TF2's launch options in {}", config.display());
+    Ok(())
 }
 
 /// Whether the Steam client is running.

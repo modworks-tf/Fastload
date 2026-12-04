@@ -1,29 +1,116 @@
 //! Patch `tf/gameinfo.txt` so custom assets can survive Valve casual servers.
 //!
-//! Changing `type multiplayer_only` to `type singleplayer_only` weakens large
-//! parts of multiplayer `sv_pure`. Fastload does this as part of Apply and
-//! keeps a backup so the user can restore the original file.
+//! Commenting out `type multiplayer_only` (`//type multiplayer_only`, as
+//! cueki does) lets custom files load there, and leaves the game type at
+//! TF2's default so its other settings stay as they are. Older Fastload
+//! versions changed it to `type singleplayer_only` instead; Apply switches
+//! those over. Fastload does this as part of Apply and keeps a backup so the
+//! user can restore the original file.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 
-const FILE_NAME: &str = "gameinfo.txt";
+pub(crate) const FILE_NAME: &str = "gameinfo.txt";
+#[cfg_attr(test, allow(dead_code))]
 const BACKUP_NAME: &str = "gameinfo.txt";
 
-const STOCK: &str = "type multiplayer_only";
-const PATCHED: &str = "type singleplayer_only";
+/// The game type TF2 ships with.
+const STOCK_TYPE: &str = "multiplayer_only";
+/// What older Fastload versions changed it to.
+const OLD_PATCHED_TYPE: &str = "singleplayer_only";
 
 /// Whether `gameinfo.txt` is in the stock or patched state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     /// Still has `type multiplayer_only`.
     Stock,
-    /// Already has `type singleplayer_only`.
+    /// The `type` line is commented out, or (from older versions) says
+    /// `type singleplayer_only`.
     Patched,
-    /// Neither line is present (user or another tool changed it).
+    /// No `type` line Fastload knows (user or another tool changed it).
     Unknown,
+}
+
+/// The `type` line of a `gameinfo.txt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TypeLine {
+    /// Byte range of the whole line, without its line ending.
+    span: std::ops::Range<usize>,
+    /// Commented out with `//`.
+    commented: bool,
+    /// The game type, lowercase and unquoted, like `multiplayer_only`.
+    value: String,
+}
+
+/// Find the `type` line: an uncommented one wins over a commented one, as
+/// that's the one TF2 reads.
+fn type_line(text: &str) -> Option<TypeLine> {
+    let mut found: Option<TypeLine> = None;
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let span = start..start + body.len();
+        start += line.len();
+
+        let trimmed = body.trim_start();
+        let (commented, rest) = match trimmed.strip_prefix("//") {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, trimmed),
+        };
+        let mut words = rest
+            .split_whitespace()
+            .map(|w| w.trim_matches('"').to_ascii_lowercase());
+        if words.next().as_deref() != Some("type") {
+            continue;
+        }
+        let Some(value) = words.next() else {
+            continue;
+        };
+        // A comment that only talks about the type isn't a commented-out line.
+        if commented && value != STOCK_TYPE && value != OLD_PATCHED_TYPE {
+            continue;
+        }
+        let candidate = TypeLine {
+            span,
+            commented,
+            value,
+        };
+        if !commented {
+            return Some(candidate);
+        }
+        found.get_or_insert(candidate);
+    }
+    found
+}
+
+/// What a `type` line means for the patch.
+fn classify(line: Option<&TypeLine>) -> State {
+    match line {
+        Some(line) if line.commented => State::Patched,
+        Some(line) if line.value == STOCK_TYPE => State::Stock,
+        Some(line) if line.value == OLD_PATCHED_TYPE => State::Patched,
+        _ => State::Unknown,
+    }
+}
+
+/// `text` with its `type` line commented out as `//type multiplayer_only`,
+/// keeping the line's indentation. `None` when it's commented out already.
+fn patch(text: &str) -> Option<String> {
+    let line = type_line(text)?;
+    if line.commented {
+        return None;
+    }
+    let body = &text[line.span.clone()];
+    let indent = &body[..body.len() - body.trim_start().len()];
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push_str(&text[..line.span.start]);
+    out.push_str(indent);
+    out.push_str("//type ");
+    out.push_str(STOCK_TYPE);
+    out.push_str(&text[line.span.end..]);
+    Some(out)
 }
 
 /// Path to TF2's `gameinfo.txt`.
@@ -36,19 +123,11 @@ pub fn path(tf_dir: &Path) -> PathBuf {
 /// Lives under the same root as the mod library (`%APPDATA%\Fastload` on
 /// Windows), so a Steam "Verify integrity" does not delete the backup.
 pub fn backup_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("FASTLOAD_SETTINGS") {
-        return Some(PathBuf::from(dir).join("gameinfo-backup"));
-    }
-    let base = if cfg!(windows) {
-        PathBuf::from(std::env::var_os("APPDATA")?).join("Fastload")
-    } else if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        PathBuf::from(xdg).join("fastload")
-    } else {
-        PathBuf::from(std::env::var_os("HOME")?).join(".local/share/fastload")
-    };
-    Some(base.join("gameinfo-backup"))
+    Some(super::data_dir()?.join("gameinfo-backup"))
 }
 
+/// Tests keep the backup next to their fake `gameinfo.txt` instead.
+#[cfg_attr(test, allow(dead_code))]
 fn backup_path() -> Result<PathBuf> {
     let dir = backup_dir().context("can't find a place to keep the gameinfo.txt backup")?;
     Ok(dir.join(BACKUP_NAME))
@@ -78,49 +157,45 @@ pub(crate) fn write_test_gameinfo(tf_dir: &Path) {
 pub fn state(tf_dir: &Path) -> Result<State> {
     let text = fs::read_to_string(path(tf_dir))
         .with_context(|| format!("can't read {}", path(tf_dir).display()))?;
-    // Check the patched form first so a file that somehow has both is treated
-    // as already patched.
-    if text.contains(PATCHED) {
-        Ok(State::Patched)
-    } else if text.contains(STOCK) {
-        Ok(State::Stock)
-    } else {
-        Ok(State::Unknown)
-    }
+    Ok(classify(type_line(&text).as_ref()))
 }
 
 /// Ensure `gameinfo.txt` is patched for casual. Creates a backup the first
-/// time. Returns `true` if the file was changed.
+/// time, and switches an older `type singleplayer_only` patch to the
+/// commented-out line. Returns `true` if the file was changed.
 pub fn ensure_patched(tf_dir: &Path) -> Result<bool> {
-    match state(tf_dir)? {
-        State::Patched => {
-            log::debug!("gameinfo.txt already patched for casual");
-            Ok(false)
-        }
+    let p = path(tf_dir);
+    let original =
+        fs::read_to_string(&p).with_context(|| format!("can't read {}", p.display()))?;
+    let line = type_line(&original);
+    match classify(line.as_ref()) {
         State::Unknown => bail!(
             "gameinfo.txt has been changed by something else. \
              Restore it (or verify TF2's files in Steam) before applying."
         ),
-        State::Stock => {
-            let p = path(tf_dir);
-            let backup = backup_path_for_install(tf_dir)?;
-            if let Some(parent) = backup.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("can't create {}", parent.display()))?;
-            }
-            if !backup.exists() {
-                fs::copy(&p, &backup)
-                    .with_context(|| format!("can't backup {}", p.display()))?;
-                log::info!("backed up gameinfo.txt to {}", backup.display());
+        State::Patched if line.as_ref().is_some_and(|l| l.commented) => {
+            log::debug!("gameinfo.txt already patched for casual");
+            Ok(false)
+        }
+        state => {
+            // Only a stock file is worth keeping as the backup. A TF2 update
+            // can bring a new stock file, so the backup follows it: putting
+            // back an older one could break the updated game.
+            if state == State::Stock {
+                let backup = backup_path_for_install(tf_dir)?;
+                if let Some(parent) = backup.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("can't create {}", parent.display()))?;
+                }
+                if fs::read(&backup).ok().as_deref() != Some(original.as_bytes()) {
+                    fs::write(&backup, &original)
+                        .with_context(|| format!("can't backup {}", p.display()))?;
+                    log::info!("backed up gameinfo.txt to {}", backup.display());
+                }
             }
 
-            let original = fs::read_to_string(&p)
-                .with_context(|| format!("can't read {}", p.display()))?;
-            let patched = original.replacen(STOCK, PATCHED, 1);
-            ensure!(
-                patched != original,
-                "couldn't find the 'type multiplayer_only' line in gameinfo.txt"
-            );
+            let patched = patch(&original)
+                .context("couldn't find the 'type multiplayer_only' line in gameinfo.txt")?;
 
             // Write to a temp file next to the target, then rename.
             let tmp = p.with_extension("txt.tmp");
@@ -133,7 +208,13 @@ pub fn ensure_patched(tf_dir: &Path) -> Result<bool> {
                 )
             })?;
 
-            log::info!("patched gameinfo.txt for casual (type singleplayer_only)");
+            if state == State::Stock {
+                log::info!("patched gameinfo.txt for casual (//type multiplayer_only)");
+            } else {
+                log::info!(
+                    "switched gameinfo.txt from type singleplayer_only to //type multiplayer_only"
+                );
+            }
             Ok(true)
         }
     }
@@ -156,11 +237,6 @@ pub fn restore(tf_dir: &Path) -> Result<bool> {
     })?;
     log::info!("restored gameinfo.txt from backup");
     Ok(true)
-}
-
-/// Whether Fastload currently has a backup of the original file.
-pub fn has_backup() -> bool {
-    backup_path().is_ok_and(|p| p.exists())
 }
 
 #[cfg(test)]
@@ -198,6 +274,68 @@ mod tests {
         assert_eq!(state(&tf).unwrap(), State::Patched);
         assert!(restore(&tf).unwrap());
         assert_eq!(state(&tf).unwrap(), State::Stock);
+    }
+
+    #[test]
+    fn backup_follows_a_tf2_update() {
+        let (_root, tf) = setup();
+        ensure_patched(&tf).unwrap();
+        // Steam puts a newer stock gameinfo.txt in place.
+        let updated = "\"GameInfo\"\n{\n\tgame \"Team Fortress 2\"\n\ttype multiplayer_only\n\tnew 1\n}\n";
+        fs::write(path(&tf), updated).unwrap();
+        ensure_patched(&tf).unwrap();
+        assert!(restore(&tf).unwrap());
+        assert_eq!(fs::read_to_string(path(&tf)).unwrap(), updated);
+    }
+
+    #[test]
+    fn comments_out_the_type_line_like_cueki() {
+        let (_root, tf) = setup();
+        ensure_patched(&tf).unwrap();
+        let text = fs::read_to_string(path(&tf)).unwrap();
+        assert_eq!(
+            text,
+            "\"GameInfo\"\n{\n\tgame \"Team Fortress 2\"\n\t//type multiplayer_only\n}\n"
+        );
+        // Windows line endings and other lines survive.
+        let crlf = "\"GameInfo\"\r\n{\r\n\ttype multiplayer_only\r\n\tnomodels 1\r\n}\r\n";
+        assert_eq!(
+            patch(crlf).unwrap(),
+            "\"GameInfo\"\r\n{\r\n\t//type multiplayer_only\r\n\tnomodels 1\r\n}\r\n"
+        );
+    }
+
+    #[test]
+    fn switches_the_old_singleplayer_patch() {
+        let (_root, tf) = setup();
+        let old = "\"GameInfo\"\n{\n\ttype singleplayer_only\n}\n";
+        fs::write(path(&tf), old).unwrap();
+        assert_eq!(state(&tf).unwrap(), State::Patched);
+        assert!(ensure_patched(&tf).unwrap());
+        assert_eq!(
+            fs::read_to_string(path(&tf)).unwrap(),
+            "\"GameInfo\"\n{\n\t//type multiplayer_only\n}\n"
+        );
+        // Not a stock file, so it isn't kept as the backup.
+        assert!(!tf.join("gameinfo.txt.bak").exists());
+        assert!(!ensure_patched(&tf).unwrap());
+    }
+
+    #[test]
+    fn any_commented_out_type_counts_as_patched() {
+        let (_root, tf) = setup();
+        let hand_edited = "\"GameInfo\"\n{\n\t// type singleplayer_only\n}\n";
+        fs::write(path(&tf), hand_edited).unwrap();
+        assert_eq!(state(&tf).unwrap(), State::Patched);
+        assert!(!ensure_patched(&tf).unwrap());
+        assert_eq!(fs::read_to_string(path(&tf)).unwrap(), hand_edited);
+        // An uncommented line is the one TF2 reads, whatever's above it.
+        let both = "//type singleplayer_only\ntype multiplayer_only\n";
+        assert_eq!(classify(type_line(both).as_ref()), State::Stock);
+        // A comment that merely mentions the word isn't the type line.
+        for comment in ["// the type of game\n", "// type of game\n"] {
+            assert_eq!(classify(type_line(comment).as_ref()), State::Unknown);
+        }
     }
 
     #[test]

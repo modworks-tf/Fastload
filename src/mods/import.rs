@@ -319,6 +319,9 @@ fn extract_7z(path: &Path, to: &Path) -> Result<()> {
 /// Works out what a mod changes from its file paths (and, for models,
 /// whether they're animation-only). Folder names follow TF2's layout, so
 /// this is a good guess but not a guarantee.
+///
+/// When these rules change, bump `LABELS_VERSION` in `mods/mod.rs` so
+/// mods already in a library get the new labels.
 pub(super) fn detect_kinds(dir: &Path) -> Result<Vec<Kind>> {
     let files = super::walk_files(dir)?;
     let is_hud = files

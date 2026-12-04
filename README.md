@@ -1,122 +1,88 @@
-<img src="assets/logo.svg" width="96" alt="Fastload logo">
+<img src="assets/logo.svg" align="right" width="110" alt="Fastload logo">
 
 # Fastload
 
-A Team Fortress 2 mod manager that is a single `.exe` and nothing else. No
-installer, no Python, no folder of support files.
+A mod manager and preloader for Team Fortress 2, in one small `.exe`.
+Nothing to install, no Python, no folder of extra files.
 
-## What it does
+Drop your mods in, put them in order and hit Apply. Fastload packs them into
+one VPK and gets them working on Valve's casual servers too.
 
-- **Finds TF2 by itself.** It asks Steam where its libraries are and looks for
-  TF2 in each one, so installs on other drives are found too. If that fails,
-  it checks the usual Steam folders on every drive, and you can always pick
-  the folder yourself.
-- **First-run setup.** It finds TF2, checks that TF2's Steam launch options
-  include `+exec fastload_preload.cfg` (with a Copy button and steps if not,
-  or **Do it for me**, which closes Steam, adds it and starts Steam again),
-  then offers to import the mods already in `tf/custom`.
-- **Manages your mods.** Add `.zip`, `.rar`, `.7z` or `.vpk` files with the
-  Add mods button (pick as many as you like), or drop them or mod folders on
-  the window. Fastload finds the mod inside wrapper folders, and an archive
-  holding several mods becomes several entries. You can:
-  - turn mods on and off
-  - drag them into order (higher in the list wins when two mods change the
-    same file)
-  - rename or remove them
-  - search the list, or filter it to mods that overlap or have problems
+## Download
 
-  Each mod is labelled by what it changes (models, sounds, particles,
-  lightmaps and so on). HUDs aren't managed: they stay in `tf/custom`.
-- **Apply.** Apply builds every mod that's on into one VPK,
-  `tf/custom/_fastload_dir.vpk`. Mods imported from `tf/custom` are moved out
-  into a backup so they don't load twice, and **Settings → Restore originals**
-  puts them back. Apply is greyed out while TF2 is running.
-- **Particles.** Fastload merges the effects from all your particle mods into
-  one set. The Particles tab shows where mods clash and lets you pick which
-  mod wins each effect. The simple view works by group (explosions, fire,
-  unusual effects and so on); the detailed view works effect by effect.
-- **Compatibility checker.** Each mod is checked against your other mods and
-  TF2's own files. You get a short summary that opens to plain-language
-  details: missing textures, broken models, files at paths TF2 never loads,
-  and so on. Right-click a mod to fix what can be fixed, like removing
-  textures nothing uses or moving files out of a doubled folder.
-- **Update check.** At startup Fastload tells you when a new version is out.
-  **Settings → Updates** checks on demand.
-- **Developer mode.** **Settings → Developer mode** adds a Logs tab showing
-  what Fastload is doing, and writes the same lines to `fastload.log`.
+Grab `fastload.exe` from the
+[latest release](https://github.com/modworks-tf/Fastload/releases/latest) and
+run it from wherever you like.
 
-Everything Fastload keeps (your mods, backups, settings, the log) is in
-`%APPDATA%\Fastload`. Nothing is written next to the exe.
+The first time, Windows may say "Windows protected your PC". That's because
+the exe isn't signed (certificates cost money). Click **More info**, then
+**Run anyway**. If you want to check your download, each release has a
+`fastload.exe.sha256` to compare against:
 
-### Launching TF2 with your mods
+```powershell
+(Get-FileHash .\fastload.exe -Algorithm SHA256).Hash
+```
 
-Click **Apply**, then launch TF2 normally from Steam. You can close Fastload
-after applying. Apply again whenever you change your mods, and after a TF2
-update.
+## Getting started
+
+1. Open Fastload. It finds TF2 on its own and checks that your launch options
+   have `+exec fastload_preload.cfg`. If they don't, **Do it for me** adds it
+   (Steam restarts to save it).
+2. Import the mods already in `tf/custom`, or drop `.zip`, `.rar`, `.7z` and
+   `.vpk` files or mod folders on the window.
+3. Click **Apply** and launch TF2 from Steam like normal.
+
+Apply again when you change your mods or TF2 updates. Fastload tells you when
+it's needed.
+
+## What you get
+
+- **Load order.** Drag mods up and down. When two change the same file, the
+  higher one wins. Turn them on and off, rename them, search, or filter by
+  type or by problems.
+- **Profiles.** Separate mod lists, say one for Sniper and one for VSH. They
+  share files, so they don't take extra space.
+- **Casual support.** Apply patches `gameinfo.txt`, preloads materials on the
+  main menu, moves sounds where casual allows them, and fits particles and
+  skyboxes into TF2's own files. Everything it touches is backed up first, and
+  **Settings → Put TF2's files back** undoes all of it.
+- **Particles.** Every particle mod is merged into one set. Pick which mod
+  wins for a whole type of effect, or effect by effect.
+- **Skyboxes.** Your top skybox mod shows on every map, not just the ones it
+  was made for. You can turn that off.
+- **Compatibility checker.** Flags missing textures, broken models, files in
+  the wrong place and files nothing uses. Right-click a mod to fix what can be
+  fixed.
+- **Competitive mode.** One switch for league matches. It keeps only the mods
+  you choose (HUDs, crosshairs and hitsounds by default) and puts TF2's files
+  back to stock.
+- **Gets along with other mods.** If a mod ships its own `valve.rc`, Fastload
+  makes sure both it and your launch options still run.
+
+HUDs aren't managed: they stay in `tf/custom` as they are. Mods you import
+from `tf/custom` are moved into a backup when you apply, so they don't load
+twice. **Settings → Restore originals** puts them back.
+
+## Where things go
+
+Everything lives in `%APPDATA%\Fastload`: your mods, backups and settings.
+Nothing is written next to the exe. If Fastload ever crashes, it saves a
+`crash.log` there. Please attach it if you report the problem.
 
 ## Building
 
-You need [Rust](https://rustup.rs/) (stable).
+You'll need [Rust](https://rustup.rs/) (stable).
 
 ```sh
 cargo build --release
 ```
 
-The exe ends up at `target/release/fastload.exe`. It only depends on DLLs that
-ship with Windows.
+The exe ends up in `target/release/`. If you want to work on Fastload,
+[AGENTS.md](AGENTS.md) explains how the project is laid out and how to test it
+without touching your real TF2.
 
-```sh
-cargo clippy --all-targets -- -D warnings   # CI requires this to be clean
-cargo test                                  # unit tests
-cargo test -- --ignored                     # also uses this machine's TF2 install and GitHub
-```
+## Credits
 
-### Testing without touching your real setup
-
-Three environment variables point Fastload somewhere else:
-
-- `FASTLOAD_TF2`: the TF2 folder to use instead of the detected one. A folder
-  with a `tf` subfolder holding `gameinfo.txt` and `tf2_misc_dir.vpk` is
-  enough.
-- `FASTLOAD_LIBRARY`: the mod library folder (default
-  `%APPDATA%\Fastload\library`).
-- `FASTLOAD_SETTINGS`: the settings folder, so the first-run setup shows again.
-
-```powershell
-$env:FASTLOAD_TF2 = "$env:TEMP\fastload-test\Team Fortress 2"
-$env:FASTLOAD_LIBRARY = "$env:TEMP\fastload-test\library"
-$env:FASTLOAD_SETTINGS = "$env:TEMP\fastload-test\settings"
-.\target\release\fastload.exe
-```
-
-### Releasing
-
-1. Bump `version` in `Cargo.toml` and commit.
-2. Tag the commit `vX.Y.Z` and push the tag.
-
-CI builds the exe and publishes it as a GitHub release, which the in-app
-update check picks up.
-
-### Developer tools
-
-`examples/vpk.rs` is a small command-line tool for poking at VPKs with
-Fastload's code:
-
-```sh
-cargo run --release --example vpk -- list    <file.vpk>
-cargo run --release --example vpk -- verify  <file.vpk>
-cargo run --release --example vpk -- extract <file.vpk> <out dir> [path prefix]
-cargo run --release --example vpk -- pack    <src dir> <out.vpk>
-cargo run --release --example vpk -- pack    <src dir> <out_dir.vpk> [archive MB]
-```
-
-The logo is drawn from shapes in `src/logo.rs`. After changing it, regenerate
-`assets/logo.svg`, `assets/logo.png` and `assets/icon.ico` (the exe's icon)
-with:
-
-```sh
-cargo run --example logo
-```
-
-For contributors and AI agents, [AGENTS.md](AGENTS.md) explains how the project
-is laid out and the rules it follows.
+The casual tricks build on cueki's casual-preloader. Icons are from
+[Font Awesome Free](https://fontawesome.com) (SIL OFL 1.1, see
+`assets/icons-LICENSE.txt`).

@@ -10,6 +10,11 @@ const TEXTURE_INDEX: usize = 208;
 const NUM_CDTEXTURES: usize = 212;
 const CDTEXTURE_INDEX: usize = 216;
 const HEADER_LEN: usize = 240;
+/// The `$includemodel` table, further into the header.
+const NUM_INCLUDE_MODELS: usize = 336;
+const INCLUDE_MODEL_INDEX: usize = 340;
+/// Size of one `mstudiomodelgroup_t`: a label offset, then a name offset.
+const INCLUDE_STRIDE: usize = 8;
 /// Size of one `mstudiotexture_t`.
 const TEXTURE_STRIDE: usize = 64;
 /// More than any real model has; guards against garbage counts.
@@ -26,6 +31,8 @@ pub struct ModelRefs {
     /// Whether the model has meshes (and so needs `.vvd`/`.vtx` files).
     /// Animation-only models have none.
     pub has_meshes: bool,
+    /// Models this one loads with `$includemodel`, as `models/….mdl`.
+    pub includes: Vec<String>,
 }
 
 impl ModelRefs {
@@ -87,10 +94,25 @@ pub fn parse(bytes: &[u8]) -> Result<ModelRefs, String> {
         search_dirs.push(String::new());
     }
 
+    // Older or cut-down headers end before the include table.
+    let mut includes = Vec::new();
+    if bytes.len() >= INCLUDE_MODEL_INDEX + 4 {
+        let includes_at = offset(INCLUDE_MODEL_INDEX)?;
+        for i in 0..count(NUM_INCLUDE_MODELS)? {
+            let entry = includes_at + i * INCLUDE_STRIDE;
+            let name_offset = read_i32(bytes, entry + 4)?;
+            let name_at = entry
+                .checked_add_signed(name_offset as isize)
+                .ok_or("has a damaged include table")?;
+            includes.push(model_path(&read_cstr(bytes, name_at)?));
+        }
+    }
+
     Ok(ModelRefs {
         has_meshes: count(NUM_BODYPARTS)? > 0 && !materials.is_empty(),
         materials,
         search_dirs,
+        includes,
     })
 }
 
@@ -121,6 +143,17 @@ pub fn is_animation_only(header: &[u8]) -> bool {
     bodyparts == 0 || textures == 0
 }
 
+/// A model path as the engine finds it: `models/….mdl`, lowercase. Valve's
+/// compiler stores `models/` in front; `.qc` files often leave it out.
+pub fn model_path(name: &str) -> String {
+    let name = normalize(name);
+    if name.starts_with("models/") {
+        name
+    } else {
+        format!("models/{name}")
+    }
+}
+
 fn normalize(s: &str) -> String {
     let s = s.replace('\\', "/").to_ascii_lowercase();
     s.trim_start_matches('/').to_owned()
@@ -143,12 +176,23 @@ fn read_cstr(bytes: &[u8], at: usize) -> Result<String, String> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A minimal model header with the given materials and folders.
     pub fn fake_mdl(materials: &[&str], dirs: &[&str], bodyparts: i32) -> Vec<u8> {
-        let mut b = vec![0u8; HEADER_LEN];
+        fake_mdl_including(materials, dirs, bodyparts, &[])
+    }
+
+    /// The same, also including other models with `$includemodel`.
+    pub fn fake_mdl_including(
+        materials: &[&str],
+        dirs: &[&str],
+        bodyparts: i32,
+        includes: &[&str],
+    ) -> Vec<u8> {
+        // The whole v48 header, so the include table is in it.
+        let mut b = vec![0u8; 408];
         b[..4].copy_from_slice(ID);
         let put =
             |b: &mut Vec<u8>, at: usize, v: i32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -176,7 +220,50 @@ pub(super) mod tests {
         put(&mut b, TEXTURE_INDEX, textures_at as i32);
         put(&mut b, NUM_CDTEXTURES, dirs.len() as i32);
         put(&mut b, CDTEXTURE_INDEX, dirs_at as i32);
+
+        let includes_at = b.len();
+        b.resize(includes_at + includes.len() * INCLUDE_STRIDE, 0);
+        for (i, name) in includes.iter().enumerate() {
+            let entry = includes_at + i * INCLUDE_STRIDE;
+            let name_at = b.len();
+            b.extend_from_slice(name.as_bytes());
+            b.push(0);
+            put(&mut b, entry + 4, (name_at - entry) as i32);
+        }
+        put(&mut b, NUM_INCLUDE_MODELS, includes.len() as i32);
+        put(&mut b, INCLUDE_MODEL_INDEX, includes_at as i32);
         b
+    }
+
+    #[test]
+    fn reads_included_models() {
+        let mdl = fake_mdl_including(
+            &[],
+            &[],
+            0,
+            &[
+                "models/weapons/c_models/Animations/sniper/huntsman.mdl",
+                r"player\pose.mdl",
+            ],
+        );
+        assert_eq!(
+            parse(&mdl).unwrap().includes,
+            [
+                "models/weapons/c_models/animations/sniper/huntsman.mdl",
+                "models/player/pose.mdl"
+            ]
+        );
+    }
+
+    /// Fastload's own include models, checked against studiomdl's output.
+    #[test]
+    fn reads_the_includes_fastload_writes() {
+        let mdl =
+            crate::mdl::include_model("fastload/x.mdl", &["player/scout_animations.mdl"]).unwrap();
+        assert_eq!(
+            parse(&mdl).unwrap().includes,
+            ["models/player/scout_animations.mdl"]
+        );
     }
 
     #[test]

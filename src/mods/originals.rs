@@ -104,6 +104,12 @@ pub fn restore(set: &BackupSet, tf_dir: &Path) -> Result<(Vec<String>, Vec<Strin
     Ok((restored, kept))
 }
 
+/// Deletes a backup set for good. Slow for big mods, so call it off the UI
+/// thread.
+pub fn delete_backup(set: &BackupSet) -> Result<()> {
+    fs::remove_dir_all(&set.dir).with_context(|| format!("can't delete {}", set.dir.display()))
+}
+
 /// The files in `dir` that make up the item `name`: a folder, or a VPK with
 /// its archives and sound caches.
 fn item_files(dir: &Path, name: &str) -> Vec<PathBuf> {
@@ -156,11 +162,24 @@ fn top_level_items(dir: &Path) -> Vec<String> {
 }
 
 /// Renames, or copies then deletes when the two are on different drives.
+/// Any other failure (usually TF2 or another program holding a file open)
+/// is returned as it is: copying, then failing to delete halfway, would
+/// leave the original half there.
 fn move_path(from: &Path, to: &Path) -> Result<()> {
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
+    match fs::rename(from, to) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+        Err(e) => return Err(e.into()),
     }
-    copy_recursive(from, to)?;
+    if let Err(e) = copy_recursive(from, to) {
+        // Don't leave a partial copy behind.
+        let _ = if to.is_dir() {
+            fs::remove_dir_all(to)
+        } else {
+            fs::remove_file(to)
+        };
+        return Err(e);
+    }
     if from.is_dir() {
         fs::remove_dir_all(from)?;
     } else {

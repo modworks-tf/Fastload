@@ -2,14 +2,14 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Link {
     Null,
     Local(usize),
     Effect(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Value {
     Bytes(Vec<u8>),
     Links(Vec<Link>),
@@ -117,8 +117,8 @@ impl<'a> Input<'a> {
     }
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<(u8, Vec<Node>)> {
-    let mut r = Input(bytes);
+/// The header's format version and the symbol dictionary.
+fn header(r: &mut Input) -> Result<(u8, Vec<String>)> {
     let version = match r.cstr()?.trim_ascii() {
         b"<!-- dmx encoding binary 2 format pcf 1 -->" => 1,
         b"<!-- dmx encoding binary 2 format pcf 2 -->" => 2,
@@ -132,6 +132,45 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(u8, Vec<Node>)> {
                 .to_owned(),
         );
     }
+    Ok((version, dict))
+}
+
+/// The names the root lists in `particleSystemDefinitions`, lowercased.
+/// Reads only the element headers and the root's attributes, which come
+/// first, so it skips most of the file.
+pub(super) fn definition_names(bytes: &[u8]) -> Result<Vec<String>> {
+    let mut r = Input(bytes);
+    let (_, dict) = header(&mut r)?;
+    let count = r.count(19)?;
+    ensure!(count > 0, "missing particle collection root");
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        r.short()?;
+        names.push(String::from_utf8_lossy(r.cstr()?).to_ascii_lowercase());
+        r.take(16)?;
+    }
+    for _ in 0..r.count(4)? {
+        let key = r.symbol(&dict)?;
+        let tag = r.take(1)?[0];
+        let value = r.value(tag, count)?;
+        if key == super::DEFINITIONS
+            && let Value::Links(links) = value
+        {
+            return Ok(links
+                .into_iter()
+                .filter_map(|link| match link {
+                    Link::Local(i) => Some(names[i].clone()),
+                    _ => None,
+                })
+                .collect());
+        }
+    }
+    Ok(Vec::new())
+}
+
+pub(super) fn decode(bytes: &[u8]) -> Result<(u8, Vec<Node>)> {
+    let mut r = Input(bytes);
+    let (version, dict) = header(&mut r)?;
     let count = r.count(19)?;
     ensure!(count > 0, "missing particle collection root");
     let mut nodes = Vec::new();
