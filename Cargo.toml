@@ -1,6 +1,6 @@
 [package]
 name = "fastload"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "A TF2 mod manager in a single exe"
 repository = "https://github.com/modworks-tf/Fastload"

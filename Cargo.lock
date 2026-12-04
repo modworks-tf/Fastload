@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "fastload"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "crc32fast",
