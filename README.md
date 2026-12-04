@@ -43,7 +43,8 @@ it's needed.
 - **Profiles.** Separate mod lists, say one for Sniper and one for VSH. They
   share files, so they don't take extra space.
 - **Casual support.** Apply patches `gameinfo.txt`, preloads materials on the
-  main menu, moves sounds where casual allows them, and fits particles and
+  main menu, loads modded map models (health and ammo packs, props) at
+  startup, moves sounds where casual allows them, and fits particles and
   skyboxes into TF2's own files. Everything it touches is backed up first, and
   **Settings → Put TF2's files back** undoes all of it.
 - **Particles.** Every particle mod is merged into one set. Pick which mod

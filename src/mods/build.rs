@@ -346,7 +346,7 @@ impl BuildPlan {
         // launch option never runs. Fastload's own runs them all, then that.
         let mut valve_rc = super::valve_rc::Outcome::default();
         if !self.layers.is_empty() {
-            super::autoload::add_to_vpk(&mut writer)?;
+            super::autoload::add_to_vpk(&mut writer, precache.models > 0)?;
             valve_rcs.reverse();
             valve_rc = super::valve_rc::add_to_vpk(&mut writer, tf_dir, valve_rcs)?;
         }

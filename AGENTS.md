@@ -61,8 +61,8 @@ binary (`src/main.rs` and `src/app/`: the egui window).
 | `src/mods/vgui.rs` | Casual: the main-menu preload panel. The enabled mods' materials, plus the rest of `tf/custom` picked by cueki's preload groups, plus cueki's stock list of TF2's own HUD icons, minus cueki's list of materials that misbehave. |
 | `src/mods/gameinfo.rs` | Casual: patches `gameinfo.txt`, with a backup. |
 | `src/mods/preload.rs` | Registers merged particle collections in TF2's particle manifest. |
-| `src/mods/autoload.rs` | Casual: `cfg/fastload_preload.cfg` in Fastload's VPK, which the `+exec fastload_preload.cfg` launch option runs to preload at startup. |
-| `src/mods/quickprecache.rs` | Casual: include-only models that chain the mods' map props and pickups (QuickPrecache-style), so TF2 keeps them loaded on Valve servers. |
+| `src/mods/autoload.rs` | Casual: `cfg/fastload_preload.cfg` in Fastload's VPK, which the `+exec fastload_preload.cfg` launch option runs to preload at startup: it loads `itemtest` and, when there are map models to load, runs `quickprecache`'s script there. |
+| `src/mods/quickprecache.rs` | Casual: include-only models that chain the mods' map props and pickups (QuickPrecache-style), so TF2 keeps them loaded on Valve servers, plus `scripts/vscripts/fastload_precache.nut`, which precaches the same models at startup so their meshes load too (the chain alone only loads headers). |
 | `src/mods/valve_rc.rs` | When any mod (enabled, or anywhere in `tf/custom`) has a `cfg/valve.rc`, writes Fastload's own into its VPK: TF2 runs only the first one it finds, so Fastload's runs the others' lines once each, then `stuffcmds` (the launch options, and so the preload) if none had it. |
 | `src/mods/scan.rs` | Finds unmanaged mods in `tf/custom`, and which names are left alone. |
 | `src/mods/originals.rs` | Moves imported originals out of `tf/custom` into a backup on Apply, and restores them. |
