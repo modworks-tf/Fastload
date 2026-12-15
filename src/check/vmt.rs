@@ -143,11 +143,21 @@ pub fn normalize_ref(value: &str) -> String {
     v
 }
 
+/// Reads a material the way TF2 does, which is more forgiving than strict
+/// KeyValues: TF2 reads bytes, so text in another encoding (Valve's own demo
+/// parrots have Windows-1251 Russian comments) is fine, and blocks still
+/// open at the end of the file count as closed.
 pub fn parse(bytes: &[u8]) -> Result<MaterialRefs, VmtError> {
     // Some tools write a UTF-8 byte order mark.
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes).map_err(|_| VmtError::NotText)?;
-    let tokens = tokenize(text);
+    // UTF-16 isn't something TF2 reads as a material.
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return Err(VmtError::NotText);
+    }
+    // Braces, quotes and the ASCII names TF2 looks for read the same in any
+    // encoding, so other bytes only need to survive as something.
+    let text = String::from_utf8_lossy(bytes);
+    let tokens = tokenize(&text);
 
     // A shader name, then the opening brace.
     match tokens.as_slice() {
@@ -193,9 +203,8 @@ pub fn parse(bytes: &[u8]) -> Result<MaterialRefs, VmtError> {
         }
         i += 1;
     }
-    if depth != 0 {
-        return Err(VmtError::Unbalanced);
-    }
+    // A block left open at the end (`depth > 0`) is fine: TF2 keeps what it
+    // read. Only a `}` with nothing to close is a problem.
     Ok(refs)
 }
 
@@ -462,12 +471,26 @@ mod tests {
         assert_eq!(parse(b"\xFF\xFE garbage"), Err(VmtError::NotText));
         assert_eq!(parse(b"{ $basetexture x }"), Err(VmtError::NoShader));
         assert_eq!(
-            parse(b"LightmappedGeneric { $basetexture x"),
+            parse(b"LightmappedGeneric { $basetexture x } }"),
             Err(VmtError::Unbalanced)
         );
         assert!(
             parse(b"\xEF\xBB\xBFUnlitGeneric { }").is_ok(),
             "BOM is fine"
         );
+    }
+
+    /// Valve ships materials both of these, and TF2 reads them fine.
+    #[test]
+    fn reads_what_tf2_reads() {
+        // Windows-1251 Russian comments, like the demo parrots'.
+        let cp1251 = b"\"VertexlitGeneric\"\r\n{\r\n\t\"$baseTexture\" \"models/parrot\"\r\n//\"$color2\" \"{231 181 59}\"  // \xc7\xee\xeb\xee\xf2\xee\xe9\r\n}";
+        let refs = parse(cp1251).unwrap();
+        assert_eq!(refs.textures, [("$basetexture".to_owned(), "models/parrot".to_owned())]);
+
+        // The root block never closed, like props_badlands/beam.vmt.
+        let open = b"\"VertexLitGeneric\" { \"$basetexture\" \"models/beam\" \"Proxies\" { \"Sine\" { } }";
+        let refs = parse(open).unwrap();
+        assert_eq!(refs.textures, [("$basetexture".to_owned(), "models/beam".to_owned())]);
     }
 }

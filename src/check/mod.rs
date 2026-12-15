@@ -52,6 +52,11 @@ pub(crate) struct StockRefs {
     pub(crate) models: HashSet<String>,
     /// Sound files TF2's own scripts name, as `sound/…`.
     pub(crate) sounds: HashSet<String>,
+    /// Textures TF2's own materials name but TF2 doesn't ship, as
+    /// (`materials/….vmt`, parameter, texture) like a missing texture is
+    /// reported. A mod that copies one of those materials to change something
+    /// else names them too, and looks no different there than TF2 does.
+    pub(crate) missing_textures: HashSet<(String, String, String)>,
     /// False when they couldn't all be read. Then nothing is offered for
     /// removal, since a file TF2 uses might look unused.
     pub(crate) complete: bool,
@@ -64,19 +69,21 @@ impl Default for StockRefs {
             materials: HashSet::new(),
             models: HashSet::new(),
             sounds: HashSet::new(),
+            missing_textures: HashSet::new(),
             complete: true,
         }
     }
 }
 
 impl StockRefs {
-    fn read(vpks: &[PathBuf], items_game: Option<&Path>) -> Result<Self> {
+    /// `paths` is every file in TF2's VPKs, to tell which textures it lacks.
+    fn read(vpks: &[PathBuf], items_game: Option<&Path>, paths: &HashSet<String>) -> Result<Self> {
         let mut refs = Self::default();
         // Every item's models, sounds, and the materials and textures
         // its styles, paints and effects use.
         if let Some(path) = items_game {
             let text = fs::read(path).with_context(|| format!("can't read {}", path.display()))?;
-            refs.add("scripts/items/items_game.txt", &text);
+            refs.add("scripts/items/items_game.txt", &text, paths);
             refs.material_mentions.extend(quoted_paths(&text));
         }
         for path in vpks {
@@ -87,15 +94,21 @@ impl StockRefs {
                     || p.ends_with(".pcf")
                     || p.ends_with(".txt")
             };
-            read_each(&vpk, wanted, |path, bytes| refs.add(path, bytes))
+            read_each(&vpk, wanted, |path, bytes| refs.add(path, bytes, paths))
                 .with_context(|| format!("can't read TF2's {}", path.display()))?;
         }
         Ok(refs)
     }
 
-    fn add(&mut self, path: &str, bytes: &[u8]) {
+    fn add(&mut self, path: &str, bytes: &[u8], paths: &HashSet<String>) {
         if path.ends_with(".vmt") {
             if let Ok(refs) = vmt::parse(bytes) {
+                for (param, texture) in refs.textures {
+                    if !paths.contains(&format!("materials/{texture}.vtf")) {
+                        self.missing_textures
+                            .insert((path.to_owned(), param, texture));
+                    }
+                }
                 self.material_mentions.extend(refs.mentions);
             }
         } else if path.ends_with(".mdl") {
@@ -267,7 +280,7 @@ impl GameIndex {
     pub(crate) fn stock(&self) -> &StockRefs {
         self.stock.get_or_init(|| {
             let started = Instant::now();
-            match StockRefs::read(&self.vpks, self.items_game.as_deref()) {
+            match StockRefs::read(&self.vpks, self.items_game.as_deref(), &self.paths) {
                 Ok(refs) => {
                     log::debug!(
                         "read what TF2's own files refer to in {:.2?}: {} material values, \
@@ -630,6 +643,16 @@ impl Checker<'_> {
             || self.game.stock().sounds.contains(path)
     }
 
+    /// Whether TF2's own copy of this material names the same missing
+    /// texture, so the mod looks no different there than TF2 itself does.
+    fn missing_in_tf2_too(&self, path: &str, param: &str, texture: &str) -> bool {
+        self.game.stock().missing_textures.contains(&(
+            path.to_owned(),
+            param.to_owned(),
+            texture.to_owned(),
+        ))
+    }
+
     /// Unused files are only offered for removal when everything TF2
     /// refers to could be read.
     fn removable(&self) -> bool {
@@ -662,7 +685,9 @@ impl Checker<'_> {
             match refs {
                 Ok(refs) => {
                     for (param, texture) in &refs.textures {
-                        if !exists(&format!("materials/{texture}.vtf")) {
+                        if !exists(&format!("materials/{texture}.vtf"))
+                            && !self.missing_in_tf2_too(path, param, texture)
+                        {
                             missing_textures.push(format!("{path}: {param} {texture}"));
                             if let Some(edit) =
                                 missing_texture_edit(refs, param, texture, has_black)

@@ -90,7 +90,7 @@ fn finds_missing_textures_and_broken_materials() {
             ),
             (
                 "materials/effects/broken.vmt",
-                b"UnlitGeneric { $basetexture x",
+                b"UnlitGeneric { $basetexture x } }",
             ),
             (
                 "materials/effects/patch.vmt",
@@ -111,6 +111,49 @@ fn finds_missing_textures_and_broken_materials() {
         [
             "materials/effects/patch.vmt: include effects/gone",
             "materials/models/player/items/scout/hat.vmt: $basetexture models/nope/missing",
+        ]
+    );
+}
+
+/// A mod that copies TF2's own material to change one thing (like adding
+/// `$nofog`) keeps any texture Valve's copy names but TF2 doesn't ship. It
+/// looks the same as without the mod there, so that's not the mod's problem.
+#[test]
+fn textures_tf2s_own_copy_is_missing_too_arent_reported() {
+    let mut missing = HashSet::new();
+    missing.insert((
+        "materials/brick/wall.vmt".to_owned(),
+        "$parallaxmap".to_owned(),
+        "brick/wall_height".to_owned(),
+    ));
+    let game = game().with_stock(StockRefs {
+        missing_textures: missing,
+        ..StockRefs::default()
+    });
+    let reports = check_with(
+        &[(
+            "nofog",
+            &[
+                (
+                    "materials/brick/wall.vmt",
+                    br#"LightmappedGeneric { $nofog 1 $basetexture models/shared/normal $parallaxmap brick/wall_height $bumpmap brick/new_missing }"#,
+                ),
+                // The same texture from another material is the mod's own doing.
+                (
+                    "materials/brick/other.vmt",
+                    br#"LightmappedGeneric { $basetexture models/shared/normal $parallaxmap brick/wall_height }"#,
+                ),
+            ],
+        )],
+        &game,
+    );
+    let report = &reports["nofog"];
+    assert_eq!(titles(report), [(Severity::Problem, "2 textures are missing")]);
+    assert_eq!(
+        report.issues[0].files,
+        [
+            "materials/brick/other.vmt: $parallaxmap brick/wall_height",
+            "materials/brick/wall.vmt: $bumpmap brick/new_missing",
         ]
     );
 }
@@ -448,7 +491,7 @@ fn files_tf2s_own_files_refer_to_are_used() {
         materials: set(&["materials/models/props/pipe_white.vmt"]),
         models: set(&["models/player/items/new_hat.mdl"]),
         sounds: set(&["sound/vo/mvm/mght/heavy_mvm_m_laugh01.mp3"]),
-        complete: true,
+        ..StockRefs::default()
     });
     let hat = fake_mdl(&["hat"], &["models/player/items/scout/"], 0);
     let reports = check_with(
